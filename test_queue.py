@@ -410,3 +410,15 @@ os._exit(23)
             commands = [cmd.command for cmd in self.send.await_args_list[0].args[1].commands]
             self.assertTrue({"settings", "publish", "group", "queue"} <= set(commands))
             self.assertEqual(len(commands), len(set(commands)))
+
+    async def test_queue_checks_current_admins(self):
+        app.write_json(app.admins_path(), [99])
+        await self.click("pause", uid=99)
+        self.assertTrue(app.queue.paused)
+        app.write_json(app.admins_path(), [])
+        (denied,) = await self.click("resume", uid=99)
+        self.assertTrue(denied.show_alert)
+        self.assertTrue(app.queue.paused)
+        with patch.object(app, "ADMINS", set()):
+            (denied,) = await self.click("export")
+            self.assertTrue(denied.show_alert)

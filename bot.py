@@ -186,7 +186,7 @@ async def deliver(rows):
         note += f"\n⏸ Очередь на паузе. Осталось картинок: {queue.pending_images()}."
     _last_send = time.monotonic()
     first = rows[0]
-    if first["chat_id"] == first["user_id"] and first["user_id"] in ADMINS:
+    if first["chat_id"] == first["user_id"] and first["user_id"] in admin_ids():
         try:
             await bot.send_message(first["chat_id"], note)
         except Exception:
@@ -248,8 +248,11 @@ def load_settings() -> dict:
 
 
 def save_settings(data: dict) -> None:
+    write_json(Path(SETTINGS_FILE), data)
+
+
+def write_json(target: Path, data) -> None:
     # A stopped write must not destroy the last working settings.
-    target = Path(SETTINGS_FILE)
     temp = target.with_name(target.name + ".tmp")
     try:
         temp.write_text(json.dumps(data, ensure_ascii=False, indent=4), encoding="utf-8")
@@ -339,9 +342,32 @@ def next_caption():
     return None
 
 
-def is_admin(m: Message) -> bool:
+def admins_path() -> Path:
+    return Path(SETTINGS_FILE).with_name("admins.json")
 
-    return not ADMINS or (m.from_user is not None and m.from_user.id in ADMINS)
+
+def extra_admins() -> set[int]:
+    try:
+        ids = json.loads(admins_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return set()
+    if not isinstance(ids, list) or any(type(uid) is not int or not 0 < uid < 2**52 for uid in ids):
+        raise ValueError("Некорректный список admins.json")
+    return set(ids) - ADMINS
+
+
+def admin_ids() -> set[int]:
+    try:
+        return ADMINS | extra_admins()
+    except (OSError, ValueError):
+        logger.error(
+            "Не удалось прочитать admins.json. Доступ только для постоянных администраторов."
+        )
+        return set(ADMINS)
+
+
+def is_admin(m: Message) -> bool:
+    return m.from_user is not None and m.from_user.id in admin_ids()
 
 
 # ============================================================
@@ -431,6 +457,7 @@ def settings_view(page="home"):
         [button(f"🔁 Частота подписи · 1 из {get_every()}", "every")],
         [button(f"✍️ Подпись · {state}", "caption")],
         [button(f"❓ Неизвестный результат · {UNKNOWN_MODES[unknown_mode()]}", "unknown")],
+        [button("👥 Администраторы", "admins")],
         [queue_button("📬 Очередь", "open")],
         [button("Закрыть", "close")],
     )
@@ -448,6 +475,117 @@ def save_option(key, value):
         changed.set()
 
 
+ADMIN_HINT = "Ответь на это сообщение числовым Telegram ID нового администратора."
+ADMIN_PAGE = 8
+
+
+def admins_view(extra, page=0):
+    ids = sorted(extra)
+    last = max(0, (len(ids) - 1) // ADMIN_PAGE)
+    page = min(page, last)
+    start = page * ADMIN_PAGE
+    permanent = ", ".join(f"<code>{uid}</code>" for uid in sorted(ADMINS)) or "нет"
+    text = (
+        f"<b>👥 Администраторы · {len(ADMINS) + len(ids)}</b>\n\n"
+        f"🔒 Постоянные (снять нельзя)\n{permanent}\n\n"
+        f"Добавлены через меню: {len(ids)}. "
+        "У всех одинаковые права, включая управление доступом."
+    )
+    rows = [[button("➕ Добавить по ID", "admins:add")]]
+    for uid in ids[start : start + ADMIN_PAGE]:
+        rows.append([button(f"Снять · {uid}", f"admins:remove:{uid}")])
+    nav = []
+    if page:
+        nav.append(button("‹ Назад", f"admins:page:{page - 1}"))
+    if page < last:
+        nav.append(button("Далее ›", f"admins:page:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([button("‹ Настройки", "home")])
+    return text, keyboard(*rows)
+
+
+def admin_confirm(uid, grant):
+    label, action = ("Назначить", "grant") if grant else ("Снять", "revoke")
+    text = (
+        f"Дать <code>{uid}</code> доступ к публикациям, очереди, настройкам и управлению администраторами?"
+        if grant
+        else f"Снять права администратора у <code>{uid}</code>?"
+    )
+    return text, keyboard([button(label, f"admins:{action}:{uid}"), button("Отмена", "admins")])
+
+
+def parse_admin_id(raw):
+    if re.fullmatch(r"[1-9][0-9]{0,15}", raw) and int(raw) < 2**52:
+        return int(raw)
+    return None
+
+
+@dp.message(F.reply_to_message.text == ADMIN_HINT, F.text)
+async def admin_reply(m: Message):
+    source = m.reply_to_message.from_user
+    if not private_admin(m.from_user, m.chat) or not source or source.id != bot.id:
+        return
+    uid = parse_admin_id(m.text.strip())
+    if not uid or uid == bot.id:
+        await m.answer(ADMIN_HINT, reply_markup=ForceReply(force_reply=True))
+        return
+    if uid in admin_ids():
+        await m.answer("Этот ID уже есть в списке администраторов.")
+        return
+    text, markup = admin_confirm(uid, True)
+    await m.answer(text, reply_markup=markup)
+
+
+async def manage_admins(q: CallbackQuery, arg: str):
+    if not private_admin(q.from_user, q.message.chat):
+        await q.answer("Открой настройки в личном чате с ботом.", show_alert=True)
+        return
+    action, _, raw = arg.partition(":")
+    if action == "add":
+        await q.answer()
+        await q.message.answer(ADMIN_HINT, reply_markup=ForceReply(force_reply=True))
+        return
+    notice = None
+    try:
+        extra = extra_admins()
+        if action in ("remove", "grant", "revoke"):
+            uid = parse_admin_id(raw)
+            if uid in ADMINS:
+                await q.answer("Постоянные администраторы защищены.", show_alert=True)
+                return
+            if not uid or uid == bot.id:
+                await q.answer("Некорректный ID.", show_alert=True)
+                return
+            if action == "remove" and uid in extra:
+                text, markup = admin_confirm(uid, False)
+                await q.answer()
+                await q.message.edit_text(text, reply_markup=markup)
+                return
+            if action == "grant" and uid not in extra:
+                extra.add(uid)
+                notice = f"Назначен администратор {uid}"
+            elif action == "revoke" and uid in extra:
+                extra.remove(uid)
+                notice = f"Права {uid} отозваны"
+            if not notice:
+                await q.answer("Список уже изменился. Открой настройки заново.", show_alert=True)
+                return
+            write_json(admins_path(), sorted(extra))
+            if action == "revoke":
+                previews.pop(uid, None)
+    except (OSError, ValueError):
+        await q.answer("Проверь содержимое и права доступа к admins.json.", show_alert=True)
+        return
+    await q.answer(notice)
+    if q.from_user.id not in admin_ids():
+        await q.message.edit_text("Твои права администратора отозваны.")
+        return
+    page = int(raw) if action == "page" and raw.isdecimal() else 0
+    text, markup = admins_view(extra, page)
+    await q.message.edit_text(text, reply_markup=markup)
+
+
 @dp.message(Command("settings"))
 async def open_settings(m: Message):
     if is_admin(m):
@@ -457,10 +595,13 @@ async def open_settings(m: Message):
 
 @dp.callback_query(F.data.startswith("cfg:"))
 async def settings_click(q: CallbackQuery):
-    if (ADMINS and q.from_user.id not in ADMINS) or not isinstance(q.message, Message):
+    if q.from_user.id not in admin_ids() or not isinstance(q.message, Message):
         await q.answer("Нет доступа", show_alert=True)
         return
     page, _, arg = q.data[4:].partition(":")
+    if page == "admins":
+        await manage_admins(q, arg)
+        return
     if page == "close":
         await q.answer()
         await q.message.edit_reply_markup(reply_markup=None)
@@ -820,7 +961,7 @@ def queue_view():
 
 
 def private_admin(user, chat):
-    return chat.type == "private" and user is not None and user.id in ADMINS
+    return chat.type == "private" and user is not None and user.id in admin_ids()
 
 
 @dp.message(Command("publish"))
@@ -867,7 +1008,7 @@ async def cmd_queue(m: Message):
     if not is_admin(m):
         return
     if not private_admin(m.from_user, m.chat):
-        await m.answer("Управление очередью доступно в личном чате администратора из ADMINS.")
+        await m.answer("Управление очередью доступно в личном чате администратора.")
         return
     text, markup = queue_view()
     await m.answer(text, reply_markup=markup)

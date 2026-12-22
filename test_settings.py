@@ -101,3 +101,87 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             app.save_option("group_size", 3)
         self.assertEqual(app.get_group_size(), 6)
         self.assertFalse(Path(app.SETTINGS_FILE + ".tmp").exists())
+
+    async def test_manage_admins(self):
+        _, view = await self.click("admins")
+        self.assertIn("<code>2</code>", view.text)
+        _, prompt = await self.click("admins:add")
+        reply = self.message(2, "3456789012")
+        reply["reply_to_message"] = self.message(self.bot.id, prompt.text)
+        (confirm,) = await self.feed(message=reply)
+        self.assertEqual(app.admin_ids(), {2})
+        grant = confirm.reply_markup.inline_keyboard[0][0].callback_data
+        _, updated = await self.click(grant.removeprefix("cfg:"))
+        self.assertEqual(app.admin_ids(), {2, 3456789012})
+        self.assertTrue(app.admins_path().is_file())
+        self.assertIn("3456789012", updated.reply_markup.inline_keyboard[1][0].text)
+        await self.click("group:4", uid=3456789012)
+        self.assertEqual(app.get_group_size(), 4)
+        _, removal = await self.click("admins:remove:3456789012")
+        self.assertIn(3456789012, app.admin_ids())
+        app.previews[3456789012] = ("preview",)
+        await self.click(removal.reply_markup.inline_keyboard[0][0].callback_data[4:])
+        self.assertEqual(app.admin_ids(), {2})
+        self.assertNotIn(3456789012, app.previews)
+        await self.click("group:9", uid=3456789012)
+        await self.click("admins:grant:77", uid=3456789012)
+        self.assertEqual(app.get_group_size(), 4)
+        self.assertEqual(app.admin_ids(), {2})
+
+    async def test_admin_protection(self):
+        app.write_json(app.admins_path(), [2, 3])
+        for action in (
+            "remove:2",
+            "revoke:2",
+            "grant:0",
+            "grant:12345",
+            "grant:abc",
+            "grant:4503599627370496",
+        ):
+            (alert,) = await self.click("admins:" + action, uid=3)
+            self.assertTrue(alert.show_alert)
+        self.assertEqual(app.admin_ids(), {2, 3})
+        menu = self.message(self.bot.id, "menu")
+        menu["chat"] = {"id": -123, "type": "group"}
+        (response,) = await self.feed(
+            callback_query={
+                "id": "1",
+                "from": self.message(2, "")["from"],
+                "data": "cfg:admins:grant:4",
+                "chat_instance": "1",
+                "message": menu,
+            }
+        )
+        self.assertTrue(response.show_alert)
+        self.assertNotIn(4, app.admin_ids())
+
+    async def test_empty_admins_deny_everyone(self):
+        with patch.object(app, "ADMINS", set()):
+            self.assertFalse(app.admin_ids())
+            for cmd in ("/settings", "/start", "/every 2", "/publish 2", "/queue", "/group 3"):
+                self.assertFalse(await self.feed(message=self.message(2, cmd)))
+            for action in ("group:3", "admins:grant:2"):
+                (denied,) = await self.click(action)
+                self.assertTrue(denied.show_alert)
+            photo = self.message(2, "")
+            del photo["text"]
+            photo["photo"] = [{"file_id": "a", "file_unique_id": "b", "width": 1, "height": 1}]
+            with patch.object(app, "enqueue") as enqueue:
+                await self.feed(message=photo)
+                enqueue.assert_not_called()
+            self.assertEqual(app.load_settings(), {})
+            self.assertFalse(app.admins_path().exists())
+
+    async def test_dynamic_only_and_corrupt_admins(self):
+        with patch.object(app, "ADMINS", set()):
+            app.write_json(app.admins_path(), [2])
+            await self.click("admins:grant:3")
+            self.assertEqual(app.admin_ids(), {2, 3})
+            app.admins_path().write_text("[true]", encoding="utf8")
+            with self.assertLogs(level="ERROR"):
+                self.assertFalse(app.admin_ids())
+        with self.assertLogs(level="ERROR"):
+            self.assertEqual(app.admin_ids(), {2})
+            (alert,) = await self.click("admins:grant:3")
+        self.assertTrue(alert.show_alert)
+        self.assertEqual(app.admins_path().read_text(encoding="utf8"), "[true]")

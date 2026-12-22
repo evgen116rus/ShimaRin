@@ -5,3 +5,5 @@ settings.json.tmp
 .venv/
 venv/
 .ruff_cache/
+admins.json
+admins.json.tmp
