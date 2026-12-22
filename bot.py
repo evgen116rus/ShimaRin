@@ -19,6 +19,10 @@ from aiogram.methods import SendDocument, SendMediaGroup, SendPhoto
 from aiogram.types import (
     InputMediaDocument,
     BotCommand,
+    CallbackQuery,
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     BufferedInputFile,
     InputMediaPhoto,
     InputMediaVideo,
@@ -389,6 +393,140 @@ def is_admin(m: Message) -> bool:
 # КОМАНДЫ
 # ============================================================
 
+def button(text, action):
+    return InlineKeyboardButton(text=text, callback_data=f"cfg:{action}")
+
+
+def keyboard(*rows):
+    return InlineKeyboardMarkup(inline_keyboard=list(rows))
+
+
+OPTIONS = {
+    "group": ("Картинок в группе", tuple(range(1, 11)), 5, get_group_size),
+    "every": ("Подпись каждые N постов", (1, 2, 3, 5, 10, 15, 20, 30), 4, get_every),
+    "delay": ("Задержка в секундах", (0, 5, 10, 30, 60, 300, 600, 3600), 4, get_send_delay),
+}
+PROMPTS = {
+    "caption": "Ответь на это сообщение новым текстом подписи.",
+    "every": "Ответь на это сообщение целым числом постов от 1.",
+    "delay": "Ответь на это сообщение числом секунд от 0 до 86400.",
+}
+
+
+def settings_view(page="home"):
+    back = [button("‹ Назад", "home")]
+    if page in OPTIONS:
+        title, values, width, read = OPTIONS[page]
+        current = read()
+        buttons = [button(("✓ " if n == current else "") + str(n), f"{page}:{n}")
+                   for n in values]
+        rows = [buttons[i:i + width] for i in range(0, len(buttons), width)]
+        if page in PROMPTS:
+            rows.append([button("Своё значение", f"input:{page}")])
+        text = f"<b>{title}</b>\nСейчас выбрано {current}."
+        if page == "every":
+            text += "\nПри изменении частоты счётчик сбросится."
+        if page == "group":
+            text += "\nВыбери 1 для отправки по одной картинке."
+        return text, keyboard(*rows, back)
+
+    if page == "caption":
+        caption = get_caption()
+        rows = [[button("✏️ Задать подпись", "input:caption")]]
+        if caption:
+            rows.append([button("Отключить и удалить", "confirm")])
+        return "<b>Подпись</b>\n\n" + (caption or "Отключена"), keyboard(*rows, back)
+    if page == "confirm":
+        return "Удалить текущую подпись?", keyboard(
+            [button("Да, удалить", "delete"), button("Отмена", "caption")]
+        )
+
+    state = "включена" if get_caption() else "отключена"
+    return "<b>⚙️ Настройки канала</b>\nИзменения общие для всех администраторов.", keyboard(
+        [button(f"🖼 Картинок в группе · {get_group_size()}", "group")],
+        [button(f"⏱ Задержка · {get_send_delay():g} с", "delay")],
+        [button(f"🔁 Частота подписи · 1 из {get_every()}", "every")],
+        [button(f"✍️ Подпись · {state}", "caption")],
+        [button("Закрыть", "close")],
+    )
+
+
+def save_option(key, value):
+    settings = load_settings()
+    settings[key] = value
+    if key == "every":
+        settings["counter"] = 0
+    save_settings(settings)
+    if key == "group_size":
+        close_batch()
+
+
+@dp.message(Command("settings"))
+async def open_settings(m: Message):
+    if is_admin(m):
+        text, markup = settings_view()
+        await m.answer(text, reply_markup=markup)
+
+
+@dp.callback_query(F.data.startswith("cfg:"))
+async def settings_click(q: CallbackQuery):
+    if (ADMINS and q.from_user.id not in ADMINS) or not isinstance(q.message, Message):
+        await q.answer("Нет доступа", show_alert=True)
+        return
+    page, _, arg = q.data[4:].partition(":")
+    if page == "close":
+        await q.answer()
+        await q.message.edit_reply_markup(reply_markup=None)
+        return
+    if page == "input" and arg in PROMPTS:
+        await q.answer()
+        await q.message.answer(PROMPTS[arg], reply_markup=ForceReply(force_reply=True))
+        return
+    notice = None
+    if page == "delete":
+        save_option("caption", "")
+        page = "home"
+        notice = "Подпись удалена"
+    elif page in OPTIONS and arg:
+        _, values, _, read = OPTIONS[page]
+        if arg not in map(str, values):
+            await q.answer("Недопустимое значение")
+            return
+        if int(arg) != read():
+            key = {"group": "group_size", "delay": "send_delay", "every": "every"}[page]
+            save_option(key, int(arg))
+            notice = "Сохранено"
+        else:
+            notice = "Уже выбрано"
+        page = "home"
+    await q.answer(notice)
+    text, markup = settings_view(page)
+    await q.message.edit_text(text, reply_markup=markup,
+                              link_preview_options=LinkPreviewOptions(is_disabled=True))
+
+
+# Только явный ответ на запрос бота. Ссылки в подписи не должны попасть в канал.
+def is_settings_reply(m: Message):
+    reply = m.reply_to_message
+    return bool(m.text and reply and reply.from_user
+                and reply.from_user.id == bot.id and reply.text in PROMPTS.values())
+
+
+@dp.message(is_settings_reply)
+async def settings_reply(m: Message):
+    if not is_admin(m):
+        return
+    key = next(k for k, prompt in PROMPTS.items() if prompt == m.reply_to_message.text)
+    command = CommandObject(command=key, args=m.text)
+    if key == "caption":
+        await set_caption(m, command, from_menu=True)
+    elif key == "delay":
+        await set_send_delay(m, command)
+    else:
+        await set_every(m, command)
+    await open_settings(m)
+
+
 @dp.message(Command("start"))
 async def start(m: Message):
 
@@ -399,6 +537,7 @@ async def start(m: Message):
         "Пришли или перешли мне картинки, видео, GIF, "
         "пост из расширенного редактора или ссылку на пост.\n\n"
 
+        "/settings — настройки с кнопками\n"
         "/caption текст — задать подпись\n"
         "/every N — добавлять подпись к каждому N-му посту\n"
         "/group N — картинок в группе (1–10)\n"
@@ -406,7 +545,8 @@ async def start(m: Message):
         "/nocaption — отключить подпись\n"
         "/status — текущие настройки\n"
         "/queue — состояние очереди отправки\n"
-        "/test — проверка доступа к каналу"
+        "/test — проверка доступа к каналу",
+        reply_markup=keyboard([button("⚙️ Настройки", "home")]),
     )
 
 
@@ -438,6 +578,7 @@ HTML_TAG_RE = re.compile(
 def build_caption(
     m: Message,
     command: CommandObject,
+    from_menu: bool = False,
 ) -> str:
 
     has_formatting = any(
@@ -447,7 +588,7 @@ def build_caption(
 
     if has_formatting:
 
-        parts = m.html_text.split(None, 1)
+        parts = ["", m.html_text] if from_menu else m.html_text.split(None, 1)
 
         caption = (
             parts[1]
@@ -475,6 +616,7 @@ def build_caption(
 async def set_caption(
     m: Message,
     command: CommandObject,
+    from_menu: bool = False,
 ):
 
     if not is_admin(m):
@@ -488,7 +630,7 @@ async def set_caption(
 
         return
 
-    caption = build_caption(m, command)
+    caption = build_caption(m, command, from_menu)
 
     if not caption:
 
@@ -515,11 +657,7 @@ async def set_caption(
 
         return
 
-    settings = load_settings()
-
-    settings["caption"] = caption
-
-    save_settings(settings)
+    save_option("caption", caption)
 
     note = ""
 
@@ -571,13 +709,7 @@ async def set_every(
 
         return
 
-    settings = load_settings()
-
-    settings["every"] = n
-
-    settings["counter"] = 0
-
-    save_settings(settings)
+    save_option("every", n)
 
     await m.answer(
         f"Готово ✅ Подпись будет у каждого {n}-го поста. "
@@ -604,7 +736,7 @@ async def set_send_delay(
 
         delay = float(raw_value)
 
-        if delay < 0 or delay > 86400:
+        if not 0 <= delay <= 86400:
             raise ValueError
 
     except ValueError:
@@ -622,11 +754,7 @@ async def set_send_delay(
 
         return
 
-    settings = load_settings()
-
-    settings["send_delay"] = delay
-
-    save_settings(settings)
+    save_option("send_delay", delay)
 
     if delay == 0:
 
@@ -647,11 +775,7 @@ async def no_caption(m: Message):
     if not is_admin(m):
         return
 
-    settings = load_settings()
-
-    settings["caption"] = ""
-
-    save_settings(settings)
+    save_option("caption", "")
 
     await m.answer(
         "Подпись отключена ✅\n"
@@ -698,10 +822,8 @@ async def set_group(m: Message, command: CommandObject):
     if arg not in {str(i) for i in range(1, 11)}:
         await m.answer(f"Сейчас картинок в группе: {get_group_size()}. Задай /group от 1 до 10.")
         return
-    settings = load_settings()
-    settings["group_size"] = int(arg)
-    save_settings(settings)
-    close_batch()
+    save_option("group_size", int(arg))
+
     await m.answer(f"Картинок в группе: {arg}")
 
 
@@ -1726,6 +1848,10 @@ async def main():
         BotCommand(
             command="start",
             description="Справка",
+        ),
+        BotCommand(
+            command="settings",
+            description="⚙️ Настройки канала",
         ),
         BotCommand(
             command="caption",
