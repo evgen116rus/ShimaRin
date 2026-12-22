@@ -185,24 +185,44 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(alert.show_alert)
         self.assertEqual(app.load_settings()["admins"], [True])
 
-    async def test_admin_migration_once(self):
-        legacy = Path(app.SETTINGS_FILE).with_name("admins.json")
-        app.write_json(legacy, [2, 3, 4, 3])
+    async def test_only_settings_grant_access(self):
+        old_file = Path(app.SETTINGS_FILE).with_name("admins.json")
+        app.write_json(old_file, [3, 4])
         app.save_settings({"caption": "custom", "counter": 23})
         app.initialize_admins()
         self.assertEqual(app.load_settings()["permanent_admins"], [2])
-        self.assertEqual(app.load_settings()["admins"], [3, 4])
-        await self.click("admins:revoke:3")
+        self.assertEqual(app.load_settings()["admins"], [])
+        self.assertEqual(app.admin_ids(), {2})
+        await self.click("admins:grant:3")
+        old_file.write_text("{invalid", encoding="utf8")
         app.initialize_admins()
-        self.assertEqual(app.admin_ids(), {2, 4})
+        self.assertEqual(app.admin_ids(), {2, 3})
         self.assertEqual(app.load_settings()["counter"], 23)
         self.assertEqual(app.get_caption(), "custom")
-        self.assertTrue(legacy.exists())
+        self.assertEqual(old_file.read_text(encoding="utf8"), "{invalid")
         with patch.object(app, "ADMINS", {99}):
             self.assertEqual(app.admin_ids(permanent_only=True), {2})
         app.save_settings({"admins": [], "permanent_admins": []})
         app.initialize_admins()
         self.assertFalse(app.admin_ids())
+
+    async def test_existing_admin_settings_are_not_rewritten(self):
+        app.save_settings({"permanent_admins": [8], "admins": [9], "group_size": 6})
+        with patch.object(app, "save_settings") as save:
+            app.initialize_admins()
+            save.assert_not_called()
+        self.assertEqual(app.admin_ids(permanent_only=True), {8})
+        self.assertEqual(app.admin_ids(), {8, 9})
+        self.assertEqual(app.get_group_size(), 6)
+
+    async def test_partial_settings_preserve_explicit_empty_list(self):
+        app.save_settings({"permanent_admins": [], "counter": 7})
+        app.initialize_admins()
+        self.assertFalse(app.admin_ids())
+        self.assertEqual(app.load_settings()["counter"], 7)
+        app.save_settings({"admins": [3]})
+        app.initialize_admins()
+        self.assertEqual(app.admin_ids(), {2, 3})
 
     async def test_fresh_settings_and_token(self):
         app.initialize_admins()

@@ -107,8 +107,8 @@ def publish():
             f"<!-- shimarin-release:{n} -->\nРелиз №{n} · ShimaRin {tag}\n\n"
             "Для хостинга с загрузкой одного файла скачайте **bot.py**. "
             "Нужны Python, aiogram и aiohttp. Для модульной установки скачайте ZIP.\n\n"
-            "При обновлении сохраните settings.json, прежний admins.json и queue.sqlite3. "
-            "Проверьте список постоянных администраторов перед запуском.\n\n"
+            "При обновлении сохраните settings.json и queue.sqlite3. "
+            "Оба списка администраторов хранятся в settings.json.\n\n"
             f"SHA-256 bot.py: `{single}`\n\nSHA-256 {archive}: `{digest}`"
         )
         gh(

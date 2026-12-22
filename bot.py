@@ -57,7 +57,7 @@ TOKEN = ""  # Личный токен для хостинга. Если пуст
 
 CHANNEL_ID = -1002188730333
 
-# Только начальные значения. После переноса списками управляет settings.json.
+# Начальные ID для первого запуска. Списки прав хранятся в settings.json.
 ADMINS = {
     105011935,
     1951524388,
@@ -358,34 +358,22 @@ def validated_ids(ids) -> set[int]:
     return set(ids)
 
 
-def initialize_admins() -> None:
-    settings = load_settings()
-    if "permanent_admins" in settings and "admins" in settings:
-        validated_ids(settings["permanent_admins"])
-        validated_ids(settings["admins"])
-        return
-    fixed = validated_ids(settings.get("permanent_admins", sorted(ADMINS)))
-    if "admins" in settings:
-        extra = validated_ids(settings["admins"])
-    else:
-        legacy = Path(SETTINGS_FILE).with_name("admins.json")
-        try:
-            extra = validated_ids(json.loads(legacy.read_text(encoding="utf-8")))
-        except FileNotFoundError:
-            extra = set()
-    settings.update(permanent_admins=sorted(fixed), admins=sorted(extra - fixed))
-    save_settings(settings)
-
-
-def admin_lists() -> tuple[set[int], set[int]]:
-    settings = load_settings()
+def admin_lists(settings: dict) -> tuple[set[int], set[int]]:
     fixed = validated_ids(settings.get("permanent_admins", sorted(ADMINS)))
     return fixed, validated_ids(settings.get("admins", [])) - fixed
 
 
+def initialize_admins() -> None:
+    settings = load_settings()
+    fixed, extra = admin_lists(settings)
+    if "permanent_admins" not in settings or "admins" not in settings:
+        settings.update(permanent_admins=sorted(fixed), admins=sorted(extra))
+        save_settings(settings)
+
+
 def admin_ids(*, permanent_only=False) -> set[int]:
     try:
-        fixed, extra = admin_lists()
+        fixed, extra = admin_lists(load_settings())
         return fixed if permanent_only else fixed | extra
     except (OSError, ValueError):
         logger.error("Ошибка чтения прав в settings.json. Доступ закрыт.")
@@ -592,7 +580,8 @@ async def manage_admins(q: CallbackQuery, arg: str):
         return
     notice = None
     try:
-        fixed, extra = admin_lists()
+        settings = load_settings()
+        fixed, extra = admin_lists(settings)
         if action in ("remove", "grant", "revoke"):
             uid = parse_admin_id(raw)
             if uid in fixed:
@@ -615,7 +604,8 @@ async def manage_admins(q: CallbackQuery, arg: str):
             if not notice:
                 await q.answer("Список уже изменился. Открой настройки заново.", show_alert=True)
                 return
-            save_option("admins", sorted(extra))
+            settings["admins"] = sorted(extra)
+            save_settings(settings)
             if action == "revoke":
                 previews.pop(uid, None)
     except (OSError, ValueError):
@@ -1775,7 +1765,7 @@ async def main():
         initialize_admins()
     except (OSError, ValueError) as exc:
         raise SystemExit(
-            "Проверь settings.json и старый admins.json. Настройки не перезаписаны."
+            "Проверь формат settings.json, списки ID и права на запись. Настройки не перезаписаны."
         ) from exc
     bot = Bot(token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 
