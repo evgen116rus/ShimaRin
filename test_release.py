@@ -11,11 +11,21 @@ def item(n):
         "body": f"<!-- shimarin-release:{n} -->\n",
         "draft": False,
         "prerelease": False,
-        "assets": [{"name": f"ShimaRin-v1.0.{n}.zip", "state": "uploaded", "size": 10}],
+        "assets": [
+            {"name": f"ShimaRin-v1.0.{n}.zip", "state": "uploaded", "size": 10},
+            {"name": "bot.py", "state": "uploaded", "size": 10},
+        ],
     }
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_local_token_blocks_release(self):
+        with (
+            patch.object(release.Path, "read_text", return_value='TOKEN = "example"'),
+            self.assertRaises(ValueError),
+        ):
+            release.clean_source()
+
     def test_retention_after_pruning(self):
         records = {}
         for n in range(1, 38):
@@ -43,7 +53,7 @@ class ReleaseTests(unittest.TestCase):
             patch.object(release, "releases", return_value=items),
             patch.object(release, "gh") as gh,
         ):
-            items[-1]["assets"] = []
+            items[-1]["assets"].pop()
             with self.assertRaises(RuntimeError):
                 release.publish()
             gh.assert_not_called()

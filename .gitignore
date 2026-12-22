@@ -8,3 +8,5 @@ venv/
 admins.json
 admins.json.tmp
 ShimaRin*.zip
+dist/
+settings.json

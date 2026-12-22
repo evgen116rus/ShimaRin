@@ -151,7 +151,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
 
         code = """
 import os, sys
-from queue_store import Queue
+from bot import Queue
 q = Queue(sys.argv[1], 12345, sys.argv[2])
 q.add(2, 2, 1, [('photo', 'uncertain')], 1, 0)
 q.add(2, 2, 2, [('photo', 'pending')], 1, 0)
@@ -412,10 +412,10 @@ os._exit(23)
             self.assertEqual(len(commands), len(set(commands)))
 
     async def test_queue_checks_current_admins(self):
-        app.write_json(app.admins_path(), [99])
+        app.save_option("admins", [99])
         await self.click("pause", uid=99)
         self.assertTrue(app.queue.paused)
-        app.write_json(app.admins_path(), [])
+        app.save_option("admins", [])
         (denied,) = await self.click("resume", uid=99)
         self.assertTrue(denied.show_alert)
         self.assertTrue(app.queue.paused)

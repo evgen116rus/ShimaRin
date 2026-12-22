@@ -53,10 +53,11 @@ logger = logging.getLogger(__name__)
 # НАСТРОЙКИ
 # ============================================================
 
-TOKEN = os.getenv("SHIMARIN_TOKEN", "")
+TOKEN = ""  # Личный токен для хостинга. Если пусто, используется SHIMARIN_TOKEN.
 
 CHANNEL_ID = -1002188730333
 
+# Только начальные значения. После переноса списками управляет settings.json.
 ADMINS = {
     105011935,
     1951524388,
@@ -239,8 +240,8 @@ def load_settings() -> dict:
             data = json.load(f)
 
             if not isinstance(data, dict):
-                data = {}
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+                raise ValueError("Некорректный settings.json")  # noqa: TRY004
+    except FileNotFoundError:
         data = {}
 
     # Old releases stored the default boost as the entire caption.
@@ -351,28 +352,44 @@ def next_caption():
     return caption or None
 
 
-def admins_path() -> Path:
-    return Path(SETTINGS_FILE).with_name("admins.json")
-
-
-def extra_admins() -> set[int]:
-    try:
-        ids = json.loads(admins_path().read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return set()
+def validated_ids(ids) -> set[int]:
     if not isinstance(ids, list) or any(type(uid) is not int or not 0 < uid < 2**52 for uid in ids):
-        raise ValueError("Некорректный список admins.json")
-    return set(ids) - ADMINS
+        raise ValueError("Ожидается список числовых Telegram ID")
+    return set(ids)
 
 
-def admin_ids() -> set[int]:
+def initialize_admins() -> None:
+    settings = load_settings()
+    if "permanent_admins" in settings and "admins" in settings:
+        validated_ids(settings["permanent_admins"])
+        validated_ids(settings["admins"])
+        return
+    fixed = validated_ids(settings.get("permanent_admins", sorted(ADMINS)))
+    if "admins" in settings:
+        extra = validated_ids(settings["admins"])
+    else:
+        legacy = Path(SETTINGS_FILE).with_name("admins.json")
+        try:
+            extra = validated_ids(json.loads(legacy.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            extra = set()
+    settings.update(permanent_admins=sorted(fixed), admins=sorted(extra - fixed))
+    save_settings(settings)
+
+
+def admin_lists() -> tuple[set[int], set[int]]:
+    settings = load_settings()
+    fixed = validated_ids(settings.get("permanent_admins", sorted(ADMINS)))
+    return fixed, validated_ids(settings.get("admins", [])) - fixed
+
+
+def admin_ids(*, permanent_only=False) -> set[int]:
     try:
-        return ADMINS | extra_admins()
+        fixed, extra = admin_lists()
+        return fixed if permanent_only else fixed | extra
     except (OSError, ValueError):
-        logger.error(
-            "Не удалось прочитать admins.json. Доступ только для постоянных администраторов."
-        )
-        return set(ADMINS)
+        logger.error("Ошибка чтения прав в settings.json. Доступ закрыт.")
+        return set()
 
 
 def is_admin(m: Message) -> bool:
@@ -424,7 +441,7 @@ def unknown_mode():
 
 
 def can_manage_admins(user, chat):
-    return chat.type == "private" and user is not None and user.id in ADMINS
+    return chat.type == "private" and user is not None and user.id in admin_ids(permanent_only=True)
 
 
 def settings_view(page="home", *, show_admins=False):
@@ -506,14 +523,14 @@ ADMIN_HINT = "Ответь на это сообщение числовым Teleg
 ADMIN_PAGE = 8
 
 
-def admins_view(extra, page=0):
+def admins_view(fixed, extra, page=0):
     ids = sorted(extra)
     last = max(0, (len(ids) - 1) // ADMIN_PAGE)
     page = min(page, last)
     start = page * ADMIN_PAGE
-    permanent = ", ".join(f"<code>{uid}</code>" for uid in sorted(ADMINS)) or "нет"
+    permanent = ", ".join(f"<code>{uid}</code>" for uid in sorted(fixed)) or "нет"
     text = (
-        f"<b>👥 Администраторы · {len(ADMINS) + len(ids)}</b>\n\n"
+        f"<b>👥 Администраторы · {len(fixed) + len(ids)}</b>\n\n"
         f"🔒 Постоянные (снять нельзя)\n{permanent}\n\n"
         f"Добавлены через меню: {len(ids)}. "
         "Только постоянные администраторы могут менять этот список."
@@ -575,10 +592,10 @@ async def manage_admins(q: CallbackQuery, arg: str):
         return
     notice = None
     try:
-        extra = extra_admins()
+        fixed, extra = admin_lists()
         if action in ("remove", "grant", "revoke"):
             uid = parse_admin_id(raw)
-            if uid in ADMINS:
+            if uid in fixed:
                 await q.answer("Постоянные администраторы защищены.", show_alert=True)
                 return
             if not uid or uid == bot.id:
@@ -598,15 +615,15 @@ async def manage_admins(q: CallbackQuery, arg: str):
             if not notice:
                 await q.answer("Список уже изменился. Открой настройки заново.", show_alert=True)
                 return
-            write_json(admins_path(), sorted(extra))
+            save_option("admins", sorted(extra))
             if action == "revoke":
                 previews.pop(uid, None)
     except (OSError, ValueError):
-        await q.answer("Проверь содержимое и права доступа к admins.json.", show_alert=True)
+        await q.answer("Проверь содержимое и права доступа к settings.json.", show_alert=True)
         return
     await q.answer(notice)
     page = int(raw) if action == "page" and raw.isdecimal() else 0
-    text, markup = admins_view(extra, page)
+    text, markup = admins_view(fixed, extra, page)
     await q.message.edit_text(text, reply_markup=markup)
 
 
@@ -1745,11 +1762,22 @@ async def fallback(m: Message):
 # ============================================================
 
 
+def get_token():
+    return TOKEN.strip() or os.getenv("SHIMARIN_TOKEN", "").strip()
+
+
 async def main():
     global bot
-    if not TOKEN:
+    token = get_token()
+    if not token:
         raise SystemExit("Задай SHIMARIN_TOKEN или укажи TOKEN в bot.py.")
-    bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    try:
+        initialize_admins()
+    except (OSError, ValueError) as exc:
+        raise SystemExit(
+            "Проверь settings.json и старый admins.json. Настройки не перезаписаны."
+        ) from exc
+    bot = Bot(token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 
     await bot.set_my_commands(
         [

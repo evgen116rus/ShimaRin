@@ -33,6 +33,13 @@ jobs:
       - run: ruff format --isolated --line-length 100 --check .
       - run: python -m unittest discover -v
       - run: python release.py build
+      - name: Test standalone bot without queue_store.py
+        run: |
+          cp test_groups.py test_settings.py test_queue.py dist/
+          cd dist
+          test ! -e queue_store.py
+          python -c "import bot, sys; assert 'queue_store' not in sys.modules"
+          python -m unittest discover -v
       - name: Test the distribution
         run: |
           python -m zipfile -e ShimaRin.zip "$RUNNER_TEMP/dist"

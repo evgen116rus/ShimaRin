@@ -113,7 +113,7 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         grant = confirm.reply_markup.inline_keyboard[0][0].callback_data
         _, updated = await self.click(grant.removeprefix("cfg:"))
         self.assertEqual(app.admin_ids(), {2, 3456789012})
-        self.assertTrue(app.admins_path().is_file())
+        self.assertEqual(app.load_settings()["admins"], [3456789012])
         self.assertIn("3456789012", updated.reply_markup.inline_keyboard[1][0].text)
         await self.click("group:4", uid=3456789012)
         self.assertEqual(app.get_group_size(), 4)
@@ -129,7 +129,7 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.admin_ids(), {2})
 
     async def test_admin_protection(self):
-        app.write_json(app.admins_path(), [2, 3])
+        app.save_option("admins", [2, 3])
         for action in (
             "remove:2",
             "revoke:2",
@@ -170,25 +170,61 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
                 await self.feed(message=photo)
                 enqueue.assert_not_called()
             self.assertEqual(app.load_settings(), {})
-            self.assertFalse(app.admins_path().exists())
+            self.assertFalse(Path(app.SETTINGS_FILE).exists())
 
     async def test_dynamic_only_and_corrupt_admins(self):
         with patch.object(app, "ADMINS", set()):
-            app.write_json(app.admins_path(), [2])
+            app.save_option("admins", [2])
             (alert,) = await self.click("admins:grant:3")
             self.assertTrue(alert.show_alert)
             self.assertEqual(app.admin_ids(), {2})
-            app.admins_path().write_text("[true]", encoding="utf8")
-            with self.assertLogs(level="ERROR"):
-                self.assertFalse(app.admin_ids())
+            app.save_option("admins", [True])
         with self.assertLogs(level="ERROR"):
-            self.assertEqual(app.admin_ids(), {2})
+            self.assertFalse(app.admin_ids())
             (alert,) = await self.click("admins:grant:3")
         self.assertTrue(alert.show_alert)
-        self.assertEqual(app.admins_path().read_text(encoding="utf8"), "[true]")
+        self.assertEqual(app.load_settings()["admins"], [True])
+
+    async def test_admin_migration_once(self):
+        legacy = Path(app.SETTINGS_FILE).with_name("admins.json")
+        app.write_json(legacy, [2, 3, 4, 3])
+        app.save_settings({"caption": "custom", "counter": 23})
+        app.initialize_admins()
+        self.assertEqual(app.load_settings()["permanent_admins"], [2])
+        self.assertEqual(app.load_settings()["admins"], [3, 4])
+        await self.click("admins:revoke:3")
+        app.initialize_admins()
+        self.assertEqual(app.admin_ids(), {2, 4})
+        self.assertEqual(app.load_settings()["counter"], 23)
+        self.assertEqual(app.get_caption(), "custom")
+        self.assertTrue(legacy.exists())
+        with patch.object(app, "ADMINS", {99}):
+            self.assertEqual(app.admin_ids(permanent_only=True), {2})
+        app.save_settings({"admins": [], "permanent_admins": []})
+        app.initialize_admins()
+        self.assertFalse(app.admin_ids())
+
+    async def test_fresh_settings_and_token(self):
+        app.initialize_admins()
+        self.assertEqual(app.load_settings()["permanent_admins"], [2])
+        self.assertEqual(app.load_settings()["admins"], [])
+        with patch.dict(app.os.environ, {"SHIMARIN_TOKEN": " from-env "}):
+            with patch.object(app, "TOKEN", " local "):
+                self.assertEqual(app.get_token(), "local")
+            with patch.object(app, "TOKEN", " "):
+                self.assertEqual(app.get_token(), "from-env")
+
+    async def test_invalid_settings_preserved(self):
+        path = Path(app.SETTINGS_FILE)
+        path.write_text("{broken", encoding="utf8")
+        with self.assertRaises(ValueError):
+            app.initialize_admins()
+        self.assertEqual(path.read_text(encoding="utf8"), "{broken")
+        with self.assertLogs(level="ERROR"):
+            self.assertFalse(app.admin_ids())
 
     async def test_only_permanent_admins_manage_access(self):
-        app.write_json(app.admins_path(), [3, 4])
+        app.save_option("admins", [3, 4])
         for uid in (2, 3):
             (menu,) = await self.feed(message=self.message(uid, "/settings"))
             _, home = await self.click("home", uid=uid)
