@@ -6,8 +6,7 @@ from unittest.mock import AsyncMock, patch
 from aiogram import Bot
 from aiogram.types import Update
 
-with patch("aiogram.client.bot.validate_token", return_value=True):
-    import bot as app
+import bot as app
 
 
 class SettingsTests(unittest.IsolatedAsyncioTestCase):
@@ -17,17 +16,22 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.bot = Bot("12345:local")
         self.send = AsyncMock()
         for mock in (
-            patch.multiple(app, bot=self.bot, ADMINS={2},
-                           SETTINGS_FILE=str(Path(tmp.name) / "settings.json")),
+            patch.multiple(
+                app, bot=self.bot, ADMINS={2}, SETTINGS_FILE=str(Path(tmp.name) / "settings.json")
+            ),
             patch.object(self.bot.session, "make_request", self.send),
         ):
             mock.start()
             self.addCleanup(mock.stop)
 
     def message(self, uid, text):
-        return {"message_id": 5, "date": 1, "chat": {"type": "private", "id": 2},
-                "from": {"id": uid, "is_bot": uid == self.bot.id, "first_name": "Test"},
-                "text": text}
+        return {
+            "message_id": 5,
+            "date": 1,
+            "chat": {"type": "private", "id": 2},
+            "from": {"id": uid, "is_bot": uid == self.bot.id, "first_name": "Test"},
+            "text": text,
+        }
 
     async def feed(self, **data):
         self.send.reset_mock()
@@ -36,13 +40,18 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         return [c.args[1] for c in self.send.await_args_list]
 
     async def click(self, action, uid=2):
-        return await self.feed(callback_query={
-            "id": "1", "from": self.message(uid, "")["from"], "chat_instance": "1",
-            "data": "cfg:" + action, "message": self.message(self.bot.id, "menu")
-        })
+        return await self.feed(
+            callback_query={
+                "id": "1",
+                "from": self.message(uid, "")["from"],
+                "chat_instance": "1",
+                "data": "cfg:" + action,
+                "message": self.message(self.bot.id, "menu"),
+            }
+        )
 
     async def test_buttons(self):
-        menu, = await self.feed(message=self.message(2, "/settings"))
+        (menu,) = await self.feed(message=self.message(2, "/settings"))
         self.assertEqual(menu.reply_markup.inline_keyboard[0][0].callback_data, "cfg:group")
         _, view = await self.click("group")
         choices = [b.callback_data for row in view.reply_markup.inline_keyboard for b in row]
@@ -63,8 +72,11 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.load_settings(), {})
 
     async def test_input(self):
-        for key, value in [("delay", "1,5"), ("every", "17"),
-                           ("caption", "Мой https://t.me/example/1")]:
+        for key, value in [
+            ("delay", "1,5"),
+            ("every", "17"),
+            ("caption", "Мой https://t.me/example/1"),
+        ]:
             _, prompt = await self.click("input:" + key)
             msg = self.message(2, value)
             msg["reply_to_message"] = self.message(self.bot.id, prompt.text)
@@ -79,3 +91,13 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(app.get_caption())
         await self.click("delete")
         self.assertEqual(app.get_caption(), "")
+
+    async def test_interrupted_settings_write(self):
+        app.save_option("group_size", 6)
+        with (
+            patch.object(Path, "replace", side_effect=OSError("write interrupted")),
+            self.assertRaises(OSError),
+        ):
+            app.save_option("group_size", 3)
+        self.assertEqual(app.get_group_size(), 6)
+        self.assertFalse(Path(app.SETTINGS_FILE + ".tmp").exists())

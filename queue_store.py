@@ -1,4 +1,5 @@
 """Persistent FIFO for a single bot and destination. One row per media item."""
+
 import base64
 import json
 import re
@@ -36,8 +37,10 @@ class Queue:
             CREATE INDEX IF NOT EXISTS open_batches ON queue(batch) WHERE batch IS NOT NULL;
         """)
         with self.db:
-            self.db.execute("INSERT INTO config(owner) SELECT ? WHERE NOT EXISTS(SELECT 1 FROM config)",
-                            (json.dumps(self.owner),))
+            self.db.execute(
+                "INSERT INTO config(owner) SELECT ? WHERE NOT EXISTS(SELECT 1 FROM config)",
+                (json.dumps(self.owner),),
+            )
             if json.loads(self.one("SELECT owner FROM config")[0]) != self.owner:
                 raise ValueError("Очередь принадлежит другому боту или каналу")
             self.db.execute("UPDATE queue SET status='review' WHERE status='sending'")
@@ -51,8 +54,10 @@ class Queue:
             return
         if mode == "discard":
             # Keep the source key so importing an old snapshot cannot revive the file.
-            self.db.execute("UPDATE queue SET status='discarded',content=NULL,batch=NULL,ready=0 "
-                            "WHERE status='review'")
+            self.db.execute(
+                "UPDATE queue SET status='discarded',content=NULL,batch=NULL,ready=0 "
+                "WHERE status='review'"
+            )
             return
         if mode != "tail":
             raise ValueError("Unknown queue policy")
@@ -60,8 +65,10 @@ class Queue:
         ids = self.db.execute("SELECT id FROM queue WHERE status='review' ORDER BY id").fetchall()
         if ids:
             last = self.one("SELECT max(id) FROM queue")[0]
-            self.db.executemany("UPDATE queue SET id=?,status='pending',batch=NULL,ready=0 WHERE id=?",
-                                ((last + i, row[0]) for i, row in enumerate(ids, 1)))
+            self.db.executemany(
+                "UPDATE queue SET id=?,status='pending',batch=NULL,ready=0 WHERE id=?",
+                ((last + i, row[0]) for i, row in enumerate(ids, 1)),
+            )
 
     def resolve_unknown(self, mode):
         with self.db:
@@ -87,30 +94,46 @@ class Queue:
         with self.db:
             if self.run():
                 return "Выгрузка уже идёт. Проверь /queue или нажми «Пауза» для отмены."
-            last = self.one(f"SELECT max(id) FROM queue WHERE status='pending' AND {IMAGE_FILTER}")[0]
+            last = self.one(
+                f"SELECT max(id) FROM queue WHERE status IN ('pending','sending') AND {IMAGE_FILTER}"
+            )[0]
             if last is None:
                 return "В очереди нет картинок для отправки."
             self.db.execute("INSERT INTO publication_run VALUES(1,?,?,?)", (count, last, size))
             self.db.execute("UPDATE config SET paused=0")
             # New photos must not join groups selected for this run.
-            self.db.execute("UPDATE queue SET batch=NULL,ready=0 WHERE status='pending' AND batch LIKE 'auto:%'")
+            self.db.execute(
+                "UPDATE queue SET batch=NULL,ready=0 WHERE status='pending' AND batch LIKE 'auto:%'"
+            )
         return None
 
     def _check_run(self):
         run = self.run()
-        if run and (run["remaining"] <= 0 or not self.one(
+        if run and (
+            run["remaining"] <= 0
+            or not self.one(
                 f"SELECT 1 FROM queue WHERE id<=? AND status IN ('pending','sending') AND {IMAGE_FILTER} LIMIT 1",
-                (run["cutoff"],))):
+                (run["cutoff"],),
+            )
+        ):
             self.db.execute("DELETE FROM publication_run")
             self.db.execute("UPDATE config SET paused=1")
 
+    def pending_images(self):
+        return self.one(f"SELECT count(*) FROM queue WHERE status='pending' AND {IMAGE_FILTER}")[0]
+
     def counts(self):
-        return dict(self.db.execute(
-            "SELECT status,count(DISTINCT group_id) FROM queue WHERE status NOT IN ('sent','discarded') GROUP BY status"))
+        return dict(
+            self.db.execute(
+                "SELECT status,count(DISTINCT group_id) FROM queue WHERE status NOT IN ('sent','discarded') GROUP BY status"
+            )
+        )
 
     def seal(self):
         with self.db:
-            self.db.execute("UPDATE queue SET batch=NULL,ready=0 WHERE status='pending' AND batch LIKE 'auto:%'")
+            self.db.execute(
+                "UPDATE queue SET batch=NULL,ready=0 WHERE status='pending' AND batch LIKE 'auto:%'"
+            )
 
     def add(self, chat, user, message, items, limit, wait, album=None, prefix="", auto=False):
         now = time.time()
@@ -118,8 +141,10 @@ class Queue:
             group = None
             for index, (kind, value) in enumerate(items):
                 part = f"{prefix}{index}"
-                if self.one("SELECT 1 FROM queue WHERE chat_id=? AND message_id=? AND part=?",
-                            (chat, message, part)):
+                if self.one(
+                    "SELECT 1 FROM queue WHERE chat_id=? AND message_id=? AND part=?",
+                    (chat, message, part),
+                ):
                     continue
                 batch = None
                 capacity = limit
@@ -135,44 +160,78 @@ class Queue:
                     row = self.one(
                         "SELECT group_id FROM queue WHERE status='pending' AND batch=? "
                         "AND (? OR id=(SELECT max(id) FROM queue)) ORDER BY id DESC LIMIT 1",
-                        (batch, bool(album)))
+                        (batch, bool(album)),
+                    )
                     group = row[0] if row else None
                 if group is None or (not batch and index % capacity == 0):
                     group = uuid4().hex
                 blob = isinstance(value, bytes)
-                self.db.execute(f"INSERT INTO queue(group_id,{FIELDS},batch,capacity,ready) "
-                                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                                (group, chat, user, message, part, kind, None if blob else value,
-                                 value if blob else None, int(now), batch, limit, now + wait if batch else 0))
-                if batch and self.one("SELECT count(*) FROM queue WHERE group_id=?", (group,))[0] >= capacity:
-                    self.db.execute("UPDATE queue SET batch=NULL,ready=0 WHERE group_id=?", (group,))
+                self.db.execute(
+                    f"INSERT INTO queue(group_id,{FIELDS},batch,capacity,ready) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        group,
+                        chat,
+                        user,
+                        message,
+                        part,
+                        kind,
+                        None if blob else value,
+                        value if blob else None,
+                        int(now),
+                        batch,
+                        limit,
+                        now + wait if batch else 0,
+                    ),
+                )
+                if (
+                    batch
+                    and self.one("SELECT count(*) FROM queue WHERE group_id=?", (group,))[0]
+                    >= capacity
+                ):
+                    self.db.execute(
+                        "UPDATE queue SET batch=NULL,ready=0 WHERE group_id=?", (group,)
+                    )
 
     def head(self):
         run = self.run()
         if run:
-            return self.one(f"SELECT group_id,ready FROM queue WHERE status='pending' AND {IMAGE_FILTER} "
-                            "AND id<=? ORDER BY id LIMIT 1", (run["cutoff"],))
-        return self.one("SELECT group_id,ready FROM queue WHERE status='pending' ORDER BY id LIMIT 1")
+            return self.one(
+                f"SELECT group_id,ready FROM queue WHERE status='pending' AND {IMAGE_FILTER} "
+                "AND id<=? ORDER BY id LIMIT 1",
+                (run["cutoff"],),
+            )
+        return self.one(
+            "SELECT group_id,ready FROM queue WHERE status='pending' ORDER BY id LIMIT 1"
+        )
 
     def _claim_images(self, group, run):
         limit = min(run["size"], run["remaining"])
         items = self.db.execute(
             f"SELECT id,group_id,chat_id,user_id,media_type,ready FROM queue WHERE status='pending' "
-            f"AND {IMAGE_FILTER} AND id<=? ORDER BY id LIMIT ?", (run["cutoff"], limit)).fetchall()
+            f"AND {IMAGE_FILTER} AND id<=? ORDER BY id LIMIT ?",
+            (run["cutoff"], limit),
+        ).fetchall()
         if not items or items[0]["group_id"] != group:
             return []
         first = items[0]
         ids = []
         for item in items:
-            if (item["chat_id"] != first["chat_id"] or item["user_id"] != first["user_id"]
-                    or item["media_type"] != first["media_type"] or item["ready"] > time.time()):
+            if (
+                item["chat_id"] != first["chat_id"]
+                or item["user_id"] != first["user_id"]
+                or item["media_type"] != first["media_type"]
+                or item["ready"] > time.time()
+            ):
                 break
             ids.append(item["id"])
         # Give only the selected images a new group. The source album may
         # still contain unselected photos or videos, which must stay pending.
         gid = uuid4().hex
-        self.db.executemany("UPDATE queue SET group_id=?,status='sending',batch=NULL,capacity=? WHERE id=?",
-                            ((gid, run["size"], i) for i in ids))
+        self.db.executemany(
+            "UPDATE queue SET group_id=?,status='sending',batch=NULL,capacity=? WHERE id=?",
+            ((gid, run["size"], i) for i in ids),
+        )
         return list(self.db.execute("SELECT * FROM queue WHERE group_id=? ORDER BY id", (gid,)))
 
     def claim(self, group):
@@ -180,15 +239,24 @@ class Queue:
             run = self.run()
             if run:
                 return self._claim_images(group, run)
-            rows = list(self.db.execute("SELECT * FROM queue WHERE group_id=? AND status='pending' ORDER BY id", (group,)))
+            rows = list(
+                self.db.execute(
+                    "SELECT * FROM queue WHERE group_id=? AND status='pending' ORDER BY id",
+                    (group,),
+                )
+            )
             if not rows:
                 return []
             photos = all(r["media_type"] == "photo" for r in rows)
             limit = rows[0]["capacity"] if photos else 10
             if len(rows) > limit:
-                self.db.execute("UPDATE queue SET group_id=?,batch=NULL,ready=0 WHERE group_id=? AND id>?",
-                                (uuid4().hex, group, rows[limit-1]["id"]))
-            self.db.execute("UPDATE queue SET status='sending',batch=NULL WHERE group_id=?", (group,))
+                self.db.execute(
+                    "UPDATE queue SET group_id=?,batch=NULL,ready=0 WHERE group_id=? AND id>?",
+                    (uuid4().hex, group, rows[limit - 1]["id"]),
+                )
+            self.db.execute(
+                "UPDATE queue SET status='sending',batch=NULL WHERE group_id=?", (group,)
+            )
             return rows[:limit]
 
     def finish(self, group, status, error=None, unknown="tail"):
@@ -196,24 +264,34 @@ class Queue:
             if status == "sent":
                 self.db.execute(
                     "UPDATE publication_run SET remaining=remaining-(SELECT count(*) FROM queue "
-                    f"WHERE group_id=? AND status='sending' AND {IMAGE_FILTER})", (group,))
-            self.db.execute("UPDATE queue SET status=?,error=?,ready=0,batch=NULL,"
-                            "content=CASE WHEN ?='sent' THEN NULL ELSE content END WHERE group_id=?",
-                            (status, error, status, group))
+                    f"WHERE group_id=? AND status='sending' AND {IMAGE_FILTER})",
+                    (group,),
+                )
+            self.db.execute(
+                "UPDATE queue SET status=?,error=?,ready=0,batch=NULL,"
+                "content=CASE WHEN ?='sent' THEN NULL ELSE content END WHERE group_id=?",
+                (status, error, status, group),
+            )
             if status == "review":
                 self._resolve_unknown(unknown)
             self._check_run()
 
     def issue(self):
-        return self.one("SELECT id,group_id,status,message_id,error,created_at,user_id FROM queue "
-                        "WHERE status IN ('review','failed') ORDER BY id LIMIT 1")
+        return self.one(
+            "SELECT id,group_id,status,message_id,error,created_at,user_id FROM queue "
+            "WHERE status IN ('review','failed') ORDER BY id LIMIT 1"
+        )
 
     def export(self):
         groups = {}
         size = 0
-        for row in self.db.execute(f"SELECT group_id,status,capacity,{FIELDS} FROM queue WHERE status NOT IN ('sent','discarded') ORDER BY id"):
-            status = 'review' if row['status'] == 'sending' else row['status']
-            group = groups.setdefault(row["group_id"], dict(status=status, limit=row["capacity"], items=[]))
+        for row in self.db.execute(
+            f"SELECT group_id,status,capacity,{FIELDS} FROM queue WHERE status NOT IN ('sent','discarded') ORDER BY id"
+        ):
+            status = "review" if row["status"] == "sending" else row["status"]
+            group = groups.setdefault(
+                row["group_id"], {"status": status, "limit": row["capacity"], "items": []}
+            )
             item = {k: row[k] for k in FIELDS.split(",")}
             if item["content"] is not None:
                 if len(item["content"]) * 4 // 3 + size > MAX_BACKUP:
@@ -223,7 +301,9 @@ class Queue:
             if size > MAX_BACKUP:
                 raise ValueError("Снимок больше 19 МиБ")
             group["items"].append(item)
-        data = json.dumps(dict(version=1, owner=self.owner, groups=list(groups.values()))).encode()
+        data = json.dumps(
+            {"version": 1, "owner": self.owner, "groups": list(groups.values())}
+        ).encode()
         if len(data) > MAX_BACKUP:
             raise ValueError("Снимок больше 19 МиБ")
         return data
@@ -232,32 +312,47 @@ class Queue:
         if len(data) > MAX_BACKUP:
             raise ValueError
         obj = json.loads(data)
-        if type(obj["version"]) is not int or obj["version"] != 1 or obj["owner"] != self.owner or not isinstance(obj["groups"], list):
+        if (
+            type(obj["version"]) is not int
+            or obj["version"] != 1
+            or obj["owner"] != self.owner
+            or not isinstance(obj["groups"], list)
+        ):
             raise ValueError
         for group in obj["groups"]:
             items = group["items"]
-            if (type(group["limit"]) is not int or not 1 <= group["limit"] <= 10
-                    or group["status"] not in ("pending", "failed", "review")
-                    or not isinstance(items, list) or not 1 <= len(items) <= 10):
+            if (
+                type(group["limit"]) is not int
+                or not 1 <= group["limit"] <= 10
+                or group["status"] not in ("pending", "failed", "review")
+                or not isinstance(items, list)
+                or not 1 <= len(items) <= 10
+            ):
                 raise ValueError
             kinds = {i["media_type"] for i in items}
-            if not kinds <= KINDS or len(items) > 1 and not (kinds <= {"photo","video"} or kinds == {"document"}):
+            if (
+                not kinds <= KINDS
+                or len(items) > 1
+                and not (kinds <= {"photo", "video"} or kinds == {"document"})
+            ):
                 raise ValueError
             for item in items:
                 for key in ("chat_id", "user_id", "message_id", "created_at"):
-                    if type(item[key]) is not int or not -2**63 < item[key] < 2**63:
+                    if type(item[key]) is not int or not -(2**63) < item[key] < 2**63:
                         raise ValueError
                 if not re.fullmatch(r"[0-9:]{1,64}", item["part"]):
                     raise ValueError
                 fid = item["file_id"]
                 if item["content"] is not None:
-                    if fid is not None or item["media_type"] not in ("photo","video","animation"):
+                    if fid is not None or item["media_type"] not in ("photo", "video", "animation"):
                         raise ValueError
                     item["content"] = base64.b64decode(item["content"], validate=True)
                     if not item["content"]:
                         raise ValueError
                 elif item["media_type"] == "copy":
-                    if not re.fullmatch(r"(?:@[a-zA-Z0-9_]{4,32}|-100[0-9]{1,16}):[0-9]{1,10}", fid):
+                    if not re.fullmatch(
+                        r"(?:@[a-zA-Z0-9_]{4,32}|-100[0-9]{1,16}):[0-9]{1,10}", fid
+                    ):
                         raise ValueError
                 elif not re.fullmatch(r"[A-Za-z0-9_-]{1,1024}", fid):
                     raise ValueError
@@ -273,6 +368,7 @@ class Queue:
                     added += self.db.execute(
                         f"INSERT INTO queue(group_id,status,capacity,{FIELDS}) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(chat_id,message_id,part) DO NOTHING",
-                        (gid, group["status"], group["limit"], *values)).rowcount
+                        (gid, group["status"], group["limit"], *values),
+                    ).rowcount
             self._resolve_unknown(unknown)
         return added

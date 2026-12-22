@@ -2,42 +2,58 @@ import asyncio
 import html
 import json
 import logging
+import os
 import re
 import time
-from uuid import uuid4
-from queue_store import Queue, MAX_BACKUP
-
+from pathlib import Path
 from urllib.parse import urljoin
+from uuid import uuid4
 
 import aiohttp
-
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramEntityTooLarge,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 from aiogram.filters import Command, CommandObject
-from aiogram.methods import SendDocument, SendMediaGroup, SendPhoto, SendAnimation, SendVideo, CopyMessage
+from aiogram.methods import (
+    CopyMessage,
+    SendAnimation,
+    SendDocument,
+    SendMediaGroup,
+    SendPhoto,
+    SendVideo,
+)
 from aiogram.types import (
-    InputMediaDocument,
     BotCommand,
+    BufferedInputFile,
     CallbackQuery,
     ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    BufferedInputFile,
+    InputMediaDocument,
     InputMediaPhoto,
     InputMediaVideo,
     LinkPreviewOptions,
     Message,
 )
 
+from queue_store import MAX_BACKUP, Queue
+
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 # ============================================================
 # НАСТРОЙКИ
 # ============================================================
 
-TOKEN = ""
+TOKEN = os.getenv("SHIMARIN_TOKEN", "")
 
 CHANNEL_ID = -1002188730333
 
@@ -50,8 +66,7 @@ ADMINS = {
 }
 
 DEFAULT_CAPTION = (
-    '<a href="https://t.me/boost/kavaikiti">поддержи канал бустом</a> '
-    "https://t.me/boost/kavaikiti"
+    '<a href="https://t.me/boost/kavaikiti">поддержи канал бустом</a> https://t.me/boost/kavaikiti'
 )
 
 DEFAULT_EVERY = 10
@@ -71,13 +86,7 @@ POST_GAP = 3.5
 # ИНИЦИАЛИЗАЦИЯ
 # ============================================================
 
-bot = Bot(
-    TOKEN,
-    default=DefaultBotProperties(
-        parse_mode=ParseMode.HTML
-    )
-)
-
+bot: Bot | None = None
 dp = Dispatcher()
 
 # ============================================================
@@ -96,8 +105,17 @@ def close_batch():
 
 
 def enqueue(m, items, *, limit=1, album=None, prefix="", auto=False):
-    queue.add(m.chat.id, m.from_user.id if m.from_user else 0, m.message_id,
-              items, limit, ALBUM_WAIT, album, prefix, auto)
+    queue.add(
+        m.chat.id,
+        m.from_user.id if m.from_user else 0,
+        m.message_id,
+        items,
+        limit,
+        ALBUM_WAIT,
+        album,
+        prefix,
+        auto,
+    )
     changed.set()
 
 
@@ -108,15 +126,25 @@ def build_request(rows, caption):
         fid = row["file_id"]
         if kind == "copy":
             chat, message = fid.split(":")
-            return CopyMessage(chat_id=CHANNEL_ID, from_chat_id=chat if chat.startswith("@") else int(chat),
-                               message_id=int(message), caption=caption or "")
+            return CopyMessage(
+                chat_id=CHANNEL_ID,
+                from_chat_id=chat if chat.startswith("@") else int(chat),
+                message_id=int(message),
+                caption=caption or "",
+            )
         if row["content"] is not None:
             fid = BufferedInputFile(row["content"], f"{i}.jpg" if kind == "photo" else f"{i}.mp4")
         if len(rows) == 1:
-            cls = {"photo": SendPhoto, "video": SendVideo, "animation": SendAnimation,
-                   "document": SendDocument}[kind]
+            cls = {
+                "photo": SendPhoto,
+                "video": SendVideo,
+                "animation": SendAnimation,
+                "document": SendDocument,
+            }[kind]
             return cls(chat_id=CHANNEL_ID, caption=caption, **{kind: fid})
-        cls = {"photo": InputMediaPhoto, "video": InputMediaVideo, "document": InputMediaDocument}[kind]
+        cls = {"photo": InputMediaPhoto, "video": InputMediaVideo, "document": InputMediaDocument}[
+            kind
+        ]
         media.append(cls(media=fid, caption=caption if i == 0 else None))
     return SendMediaGroup(chat_id=CHANNEL_ID, media=media)
 
@@ -124,6 +152,7 @@ def build_request(rows, caption):
 async def deliver(rows):
     global _last_send
     gid = rows[0]["group_id"]
+    limited = queue.run() is not None
     request = None
     try:
         request = build_request(rows, next_caption())
@@ -136,8 +165,11 @@ async def deliver(rows):
                     raise
                 await asyncio.sleep(exc.retry_after + 1)
     except Exception as exc:
-        logging.exception("Publication failed %s", gid)
-        rejected = isinstance(exc, (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter))
+        logger.exception("Publication failed %s", gid)
+        rejected = isinstance(exc, TelegramEntityTooLarge) or (
+            isinstance(exc, TelegramAPIError)
+            and not isinstance(exc, (TelegramNetworkError, TelegramServerError))
+        )
         status = "failed" if request is None or rejected else "review"
         mode = unknown_mode()
         queue.finish(gid, status, type(exc).__name__, mode)
@@ -150,24 +182,26 @@ async def deliver(rows):
     else:
         queue.finish(gid, "sent")
         note = f"✅ Опубликовано файлов: {len(rows)}"
+    if limited and queue.paused:
+        note += f"\n⏸ Очередь на паузе. Осталось картинок: {queue.pending_images()}."
     _last_send = time.monotonic()
     first = rows[0]
     if first["chat_id"] == first["user_id"] and first["user_id"] in ADMINS:
         try:
             await bot.send_message(first["chat_id"], note)
         except Exception:
-            logging.exception("Queue notification failed")
+            logger.exception("Queue notification failed")
 
 
 async def drain():
     while not queue.paused and (head := queue.head()):
         gid = head["group_id"]
-        deadline = time.monotonic() + get_send_delay()
+        started = time.monotonic()
         while not queue.paused:
             head = queue.head()
             if not head or head["group_id"] != gid:
                 break
-            due = max(_last_send + POST_GAP, 0 if queue.run() else deadline)
+            due = max(_last_send + POST_GAP, 0 if queue.run() else started + get_send_delay())
             remaining = max(due - time.monotonic(), head["ready"] - time.time())
             if remaining <= 0:
                 rows = queue.claim(gid)
@@ -177,7 +211,7 @@ async def drain():
             changed.clear()
             try:
                 await asyncio.wait_for(changed.wait(), remaining)
-            except asyncio.TimeoutError:
+            except asyncio.TimeoutError:  # noqa: UP041 - distinct exception on Python 3.10
                 pass
 
 
@@ -187,7 +221,7 @@ async def worker():
         try:
             await drain()
         except Exception:
-            logging.exception("Queue worker error")
+            logger.exception("Queue worker error")
             await asyncio.sleep(5)
             continue
         await changed.wait()
@@ -214,19 +248,14 @@ def load_settings() -> dict:
 
 
 def save_settings(data: dict) -> None:
-
-    with open(
-        SETTINGS_FILE,
-        "w",
-        encoding="utf-8",
-    ) as f:
-
-        json.dump(
-            data,
-            f,
-            ensure_ascii=False,
-            indent=4,
-        )
+    # A stopped write must not destroy the last working settings.
+    target = Path(SETTINGS_FILE)
+    temp = target.with_name(target.name + ".tmp")
+    try:
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=4), encoding="utf-8")
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def get_caption() -> str:
@@ -251,7 +280,6 @@ def get_every() -> int:
         )
 
     except (TypeError, ValueError):
-
         return DEFAULT_EVERY
 
 
@@ -278,7 +306,6 @@ def get_send_delay() -> float:
         )
 
     except (TypeError, ValueError):
-
         return 0.0
 
 
@@ -314,18 +341,13 @@ def next_caption():
 
 def is_admin(m: Message) -> bool:
 
-    return (
-        not ADMINS
-        or (
-            m.from_user is not None
-            and m.from_user.id in ADMINS
-        )
-    )
+    return not ADMINS or (m.from_user is not None and m.from_user.id in ADMINS)
 
 
 # ============================================================
 # КОМАНДЫ
 # ============================================================
+
 
 def button(text, action):
     return InlineKeyboardButton(text=text, callback_data=f"cfg:{action}")
@@ -363,8 +385,10 @@ def settings_view(page="home"):
     back = [button("‹ Назад", "home")]
     if page == "unknown":
         current = unknown_mode()
-        rows = [[button(("✓ " if key == current else "") + label, "unknown:" + key)]
-                for key, label in UNKNOWN_MODES.items()]
+        rows = [
+            [button(("✓ " if key == current else "") + label, "unknown:" + key)]
+            for key, label in UNKNOWN_MODES.items()
+        ]
         text = (
             "<b>Неизвестный результат отправки</b>\n"
             "После обрыва связи или перезапуска бот может не знать, появился ли пост в канале.\n\n"
@@ -378,9 +402,8 @@ def settings_view(page="home"):
     if page in OPTIONS:
         title, values, width, read = OPTIONS[page]
         current = read()
-        buttons = [button(("✓ " if n == current else "") + str(n), f"{page}:{n}")
-                   for n in values]
-        rows = [buttons[i:i + width] for i in range(0, len(buttons), width)]
+        buttons = [button(("✓ " if n == current else "") + str(n), f"{page}:{n}") for n in values]
+        rows = [buttons[i : i + width] for i in range(0, len(buttons), width)]
         if page in PROMPTS:
             rows.append([button("Своё значение", f"input:{page}")])
         text = f"<b>{title}</b>\nСейчас выбрано {current}."
@@ -408,7 +431,7 @@ def settings_view(page="home"):
         [button(f"🔁 Частота подписи · 1 из {get_every()}", "every")],
         [button(f"✍️ Подпись · {state}", "caption")],
         [button(f"❓ Неизвестный результат · {UNKNOWN_MODES[unknown_mode()]}", "unknown")],
-        [queue_button("📬 Очередь", "show")],
+        [queue_button("📬 Очередь", "open")],
         [button("Закрыть", "close")],
     )
 
@@ -421,6 +444,8 @@ def save_option(key, value):
     save_settings(settings)
     if key == "group_size":
         close_batch()
+    if key == "send_delay" and changed is not None:
+        changed.set()
 
 
 @dp.message(Command("settings"))
@@ -473,15 +498,21 @@ async def settings_click(q: CallbackQuery):
         page = "home"
     await q.answer(notice)
     text, markup = settings_view(page)
-    await q.message.edit_text(text, reply_markup=markup,
-                              link_preview_options=LinkPreviewOptions(is_disabled=True))
+    await q.message.edit_text(
+        text, reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True)
+    )
 
 
 # Только явный ответ на запрос бота. Ссылки в подписи не должны попасть в канал.
 def is_settings_reply(m: Message):
     reply = m.reply_to_message
-    return bool(m.text and reply and reply.from_user
-                and reply.from_user.id == bot.id and reply.text in PROMPTS.values())
+    return bool(
+        m.text
+        and reply
+        and reply.from_user
+        and reply.from_user.id == bot.id
+        and reply.text in PROMPTS.values()
+    )
 
 
 @dp.message(is_settings_reply)
@@ -508,7 +539,6 @@ async def start(m: Message):
     await m.answer(
         "Пришли или перешли мне картинки, видео, GIF, "
         "пост из расширенного редактора или ссылку на пост.\n\n"
-
         "/settings — настройки с кнопками\n"
         "/caption текст — задать подпись\n"
         "/every N — добавлять подпись к каждому N-му посту\n"
@@ -529,7 +559,7 @@ async def start(m: Message):
 
 MD_LINK_RE = re.compile(
     r'\[([^\]]+)\]\((?:<a href="[^"]*">)?'
-    r'(https?://[^)\s<]+)(?:</a>)?\)'
+    r"(https?://[^)\s<]+)(?:</a>)?\)"
 )
 
 AUTO_ENTITIES = {
@@ -544,7 +574,7 @@ AUTO_ENTITIES = {
 
 HTML_TAG_RE = re.compile(
     r"</?(a|b|i|u|s|em|strong|code|pre|tg-spoiler|blockquote)\b",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -554,30 +584,17 @@ def build_caption(
     from_menu: bool = False,
 ) -> str:
 
-    has_formatting = any(
-        e.type not in AUTO_ENTITIES
-        for e in (m.entities or [])
-    )
+    has_formatting = any(e.type not in AUTO_ENTITIES for e in (m.entities or []))
 
     if has_formatting:
-
         parts = ["", m.html_text] if from_menu else m.html_text.split(None, 1)
 
-        caption = (
-            parts[1]
-            if len(parts) > 1
-            else ""
-        )
+        caption = parts[1] if len(parts) > 1 else ""
 
     else:
-
         raw = command.args or ""
 
-        caption = (
-            raw
-            if HTML_TAG_RE.search(raw)
-            else html.escape(raw, quote=False)
-        )
+        caption = raw if HTML_TAG_RE.search(raw) else html.escape(raw, quote=False)
 
     return MD_LINK_RE.sub(
         r'<a href="\2">\1</a>',
@@ -596,37 +613,25 @@ async def set_caption(
         return
 
     if not command.args:
-
-        await m.answer(
-            "Использование: /caption текст подписи"
-        )
+        await m.answer("Использование: /caption текст подписи")
 
         return
 
     caption = build_caption(m, command, from_menu)
 
     if not caption:
-
-        await m.answer(
-            "Подпись получилась пустой."
-        )
+        await m.answer("Подпись получилась пустой.")
 
         return
 
     try:
-
         await m.answer(
             caption,
-            link_preview_options=LinkPreviewOptions(
-                is_disabled=True
-            ),
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
 
-    except Exception as e:
-
-        await m.answer(
-            f"❌ Не удалось разобрать подпись: {e}"
-        )
+    except TelegramAPIError as e:
+        await m.answer(f"❌ Не удалось разобрать подпись: {html.escape(str(e))}")
 
         return
 
@@ -641,17 +646,11 @@ async def set_caption(
     )
 
     if len(plain_caption) > CAPTION_LIMIT:
-
         note = (
-            f"\n⚠️ Подпись длиннее {CAPTION_LIMIT} символов. "
-            "Telegram может не принять её к медиа."
+            f"\n⚠️ Подпись длиннее {CAPTION_LIMIT} символов. Telegram может не принять её к медиа."
         )
 
-    await m.answer(
-        "Подпись сохранена ✅\n"
-        f"Добавляется к каждому {get_every()}-му посту."
-        + note
-    )
+    await m.answer(f"Подпись сохранена ✅\nДобавляется к каждому {get_every()}-му посту." + note)
 
 
 @dp.message(Command("every"))
@@ -664,30 +663,19 @@ async def set_every(
         return
 
     try:
-
-        n = int(
-            (command.args or "").strip()
-        )
+        n = int((command.args or "").strip())
 
     except ValueError:
-
         n = 0
 
     if n < 1:
-
-        await m.answer(
-            "Использование: /every 10\n"
-            "1 = подпись к каждому посту."
-        )
+        await m.answer("Использование: /every 10\n1 = подпись к каждому посту.")
 
         return
 
     save_option("every", n)
 
-    await m.answer(
-        f"Готово ✅ Подпись будет у каждого {n}-го поста. "
-        "Счётчик сброшен."
-    )
+    await m.answer(f"Готово ✅ Подпись будет у каждого {n}-го поста. Счётчик сброшен.")
 
 
 @dp.message(Command("delay"))
@@ -699,21 +687,15 @@ async def set_send_delay(
     if not is_admin(m):
         return
 
-    raw_value = (
-        (command.args or "")
-        .strip()
-        .replace(",", ".")
-    )
+    raw_value = (command.args or "").strip().replace(",", ".")
 
     try:
-
         delay = float(raw_value)
 
         if not 0 <= delay <= 86400:
             raise ValueError
 
     except ValueError:
-
         await m.answer(
             "Использование: /delay 10\n"
             "Укажи число секунд от 0 до 86400.\n\n"
@@ -730,16 +712,10 @@ async def set_send_delay(
     save_option("send_delay", delay)
 
     if delay == 0:
-
-        await m.answer(
-            "Дополнительная задержка отключена ✅"
-        )
+        await m.answer("Дополнительная задержка отключена ✅")
 
     else:
-
-        await m.answer(
-            f"Задержка перед отправкой установлена: {delay:g} сек. ✅"
-        )
+        await m.answer(f"Задержка перед отправкой установлена: {delay:g} сек. ✅")
 
 
 @dp.message(Command("nocaption"))
@@ -750,10 +726,7 @@ async def no_caption(m: Message):
 
     save_option("caption", "")
 
-    await m.answer(
-        "Подпись отключена ✅\n"
-        "Чтобы включить снова, используй /caption."
-    )
+    await m.answer("Подпись отключена ✅\nЧтобы включить снова, используй /caption.")
 
 
 @dp.message(Command("status"))
@@ -779,12 +752,10 @@ async def status(m: Message):
         f"Неизвестный результат: {UNKNOWN_MODES[unknown_mode()]}\n"
         f"Задержка перед отправкой: {get_send_delay():g} сек.\n"
         f"Подпись добавляется к каждому {every}-му посту.\n"
-        f"Опубликовано постов (счётчик): {counter}\n"
+        f"Попыток публикации: {counter}\n"
         f"Подпись будет у поста через: {until}\n\n"
         f"Подпись:\n{get_caption() or '- нет -'}",
-        link_preview_options=LinkPreviewOptions(
-            is_disabled=True
-        ),
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
 
 
@@ -808,27 +779,43 @@ def queue_button(text, action):
 def queue_view():
     counts = queue.counts()
     state = "на паузе" if queue.paused else "работает"
-    text = (f"📬 <b>Очередь {state}</b>\n"
-            f"Ожидают групп: {counts.get('pending', 0)}\n"
-            f"Отправляется: {counts.get('sending', 0)}\n"
-            f"Ошибок: {counts.get('failed', 0)} · Проверить: {counts.get('review', 0)}")
-    rows = [[queue_button("▶️ Продолжить", "resume") if queue.paused else queue_button("⏸ Пауза", "pause"),
-             queue_button("Обновить", "show")],
-            [queue_button("📤 Экспорт", "export"), queue_button("📥 Импорт", "import")]]
+    text = (
+        f"📬 <b>Очередь {state}</b>\n"
+        f"Картинок в ожидании: <b>{queue.pending_images()}</b> · Группа до {get_group_size()}\n"
+        f"Всего групп в ожидании: {counts.get('pending', 0)}\n"
+        f"Отправляется: {counts.get('sending', 0)}\n"
+        f"Ошибок: {counts.get('failed', 0)} · Проверить: {counts.get('review', 0)}"
+    )
+    rows = [
+        [
+            queue_button("▶️ Продолжить", "resume")
+            if queue.paused
+            else queue_button("⏸ Пауза", "pause"),
+            queue_button("Обновить", "show"),
+        ],
+        [queue_button("📤 Экспорт", "export"), queue_button("📥 Импорт", "import")],
+    ]
     run = queue.run()
     if run:
         text += f"\nОсталось выгрузить до {run['remaining']} картинок. Пауза отменит выгрузку."
     else:
+        rows.insert(0, [queue_button("🖼 Выгрузить картинки", "publish")])
         text += "\n/publish N — выгрузить до N картинок и остановиться."
     issue = queue.issue()
     if issue:
         gid = issue["group_id"]
-        text += (f"\n\nПроверь в канале группу №{issue['id']} "
-                 f"(отправитель {issue['user_id']}, сообщение {issue['message_id']}).\n"
-                 f"Причина: {issue['error'] or 'результат не подтверждён'}.\n"
-                 "Если пост уже есть, отметь его опубликованным. Повтор может создать дубль.")
-        rows += [[queue_button("Повторить", "retry:" + gid),
-                  queue_button("Уже опубликовано", "sent:" + gid)]]
+        text += (
+            f"\n\nПроверь в канале группу №{issue['id']} "
+            f"(отправитель {issue['user_id']}, сообщение {issue['message_id']}).\n"
+            f"Причина: {issue['error'] or 'результат не подтверждён'}.\n"
+            "Если пост уже есть, отметь его опубликованным. Повтор может создать дубль."
+        )
+        rows += [
+            [
+                queue_button("Повторить", "retry:" + gid),
+                queue_button("Уже опубликовано", "sent:" + gid),
+            ]
+        ]
     return text, keyboard(*rows)
 
 
@@ -840,9 +827,27 @@ def private_admin(user, chat):
 async def cmd_publish(m: Message, command: CommandObject):
     if not private_admin(m.from_user, m.chat):
         return
-    raw = (command.args or "").strip()
+    await start_publication(m, command.args or "")
+
+
+PUBLISH_HINT = (
+    "Сколько картинок отправить в канал? Ответь числом. После выгрузки очередь встанет на паузу."
+)
+
+
+@dp.message(F.reply_to_message.text == PUBLISH_HINT, F.text)
+async def publish_reply(m: Message):
+    source = m.reply_to_message.from_user
+    if private_admin(m.from_user, m.chat) and source and source.id == bot.id:
+        await start_publication(m, m.text)
+
+
+async def start_publication(m: Message, raw: str):
+    raw = raw.strip()
     if not re.fullmatch(r"[0-9]{1,18}", raw) or int(raw) < 1:
-        await m.answer("Укажи число картинок. Например, /publish 33 при /group 10 даст 10 + 10 + 10 + 3.")
+        await m.answer(
+            "Укажи число картинок. Например, /publish 33 при /group 10 даст 10 + 10 + 10 + 3."
+        )
         return
     count = int(raw)
     size = get_group_size()
@@ -851,8 +856,10 @@ async def cmd_publish(m: Message, command: CommandObject):
         await m.answer(error)
         return
     changed.set()
-    await m.answer(f"Выгружаю до {count} картинок без /delay. Размер группы фото — {size}. "
-                   "Картинки из текущей отправки входят в лимит. Затем очередь встанет на паузу.")
+    await m.answer(
+        f"Выгружаю до {count} картинок без /delay. Размер группы фото — {size}. "
+        "Картинки из текущей отправки входят в лимит. Затем очередь встанет на паузу."
+    )
 
 
 @dp.message(Command("queue"))
@@ -878,14 +885,19 @@ async def queue_click(q: CallbackQuery):
         return
     action, _, arg = q.data[2:].partition(":")
     await q.answer()
+    if action == "publish":
+        await m.answer(PUBLISH_HINT, reply_markup=ForceReply(force_reply=True))
+        return
     if action == "export":
         try:
             data = queue.export()
         except ValueError as exc:
             await m.answer(f"{exc}. Для переноса останови бота и скопируй queue.sqlite3.")
             return
-        await m.answer_document(BufferedInputFile(data, "shima-queue.json"),
-                                caption="Неотправленные публикации. Файл содержит ID и медиа. Храни его в секрете.")
+        await m.answer_document(
+            BufferedInputFile(data, "shima-queue.json"),
+            caption="Неотправленные публикации. Файл содержит ID и медиа. Храни его в секрете.",
+        )
         return
     if action == "import":
         await m.answer(IMPORT_HINT, reply_markup=ForceReply(force_reply=True))
@@ -906,7 +918,7 @@ async def queue_click(q: CallbackQuery):
         total = sum(len(g["items"]) for g in groups)
         added = queue.restore(groups, preview[3])
         changed.set()
-        await m.edit_text(f"Добавлено файлов: {added}. Пропущено повторов: {total-added}.")
+        await m.edit_text(f"Добавлено файлов: {added}. Пропущено повторов: {total - added}.")
     elif action in ("pause", "resume"):
         queue.pause(action == "pause")
         changed.set()
@@ -916,7 +928,7 @@ async def queue_click(q: CallbackQuery):
             queue.finish(arg, "pending" if action == "retry" else "sent")
             changed.set()
     text, markup = queue_view()
-    if action in ("show", "apply"):
+    if action in ("open", "apply"):
         await m.answer(text, reply_markup=markup)
     else:
         try:
@@ -945,7 +957,7 @@ async def queue_file(m: Message):
         await m.answer("Некорректный снимок или другой бот/канал. Очередь не изменена.")
         return
     except Exception:
-        logging.exception("Queue download failed")
+        logger.exception("Queue download failed")
         await m.answer("Не удалось скачать файл. Очередь не изменена.")
         return
     token = uuid4().hex
@@ -956,11 +968,14 @@ async def queue_file(m: Message):
     total = sum(len(g["items"]) for g in groups)
     held = sum(g["status"] == "failed" for g in groups)
     uncertain = sum(g["status"] == "review" for g in groups)
-    await m.answer(f"Групп: {len(groups)}, файлов: {total}. Ошибок: {held}.\n"
-                   f"Неизвестный результат: {uncertain}. Режим «{UNKNOWN_MODES[mode]}».\n"
-                   "Добавить в конец без повторов? Если очередь работает, отправка начнётся автоматически.",
-                   reply_markup=keyboard([queue_button("Добавить", "apply:" + token),
-                                          queue_button("Отмена", "cancel:" + token)]))
+    await m.answer(
+        f"Групп: {len(groups)}, файлов: {total}. Ошибок: {held}.\n"
+        f"Неизвестный результат: {uncertain}. Режим «{UNKNOWN_MODES[mode]}».\n"
+        "Добавить в конец без повторов? Если очередь работает, отправка начнётся автоматически.",
+        reply_markup=keyboard(
+            [queue_button("Добавить", "apply:" + token), queue_button("Отмена", "cancel:" + token)]
+        ),
+    )
 
 
 @dp.message(Command("test"))
@@ -970,7 +985,6 @@ async def test(m: Message):
         return
 
     try:
-
         chat = await bot.get_chat(CHANNEL_ID)
 
         me = await bot.get_chat_member(
@@ -979,20 +993,17 @@ async def test(m: Message):
         )
 
         await m.answer(
-            f"Канал: {chat.title}\n"
-            f"Статус бота: {me.status}"
+            f"Канал: {html.escape(chat.title or str(CHANNEL_ID))}\nСтатус бота: {me.status.value}"
         )
 
-    except Exception as e:
-
-        await m.answer(
-            f"❌ {e}"
-        )
+    except TelegramAPIError as e:
+        await m.answer(f"❌ {html.escape(str(e))}")
 
 
 # ============================================================
 # АЛЬБОМЫ
 # ============================================================
+
 
 @dp.message(F.photo)
 @dp.message(F.video)
@@ -1015,25 +1026,28 @@ async def on_media(m: Message):
         kind = "video_document"
     album = m.media_group_id if kind in ("photo", "video") else None
     try:
-        enqueue(m, [(kind, file.file_id)], limit=get_group_size() if auto or album else 1,
-                album=album, auto=auto)
+        enqueue(
+            m,
+            [(kind, file.file_id)],
+            limit=get_group_size() if auto or album else 1,
+            album=album,
+            auto=auto,
+        )
     except Exception:
-        logging.exception("Could not save incoming media")
-        await m.answer("Не удалось записать файл в очередь. Проверь доступ к базе и свободное место.")
+        logger.exception("Could not save incoming media")
+        await m.answer(
+            "Не удалось записать файл в очередь. Проверь доступ к базе и свободное место."
+        )
 
 
 def get_rich(m: Message):
 
-    rm = (
-        getattr(m, "rich_message", None)
-        or (m.model_extra or {}).get("rich_message")
-    )
+    rm = getattr(m, "rich_message", None) or (m.model_extra or {}).get("rich_message")
 
     if rm is None:
         return None
 
     if hasattr(rm, "model_dump"):
-
         return rm.model_dump(
             mode="json",
             exclude_none=True,
@@ -1048,48 +1062,32 @@ def collect_media(
 ):
 
     if isinstance(node, dict):
-
         t = node.get("type")
 
-        if (
-            t == "photo"
-            and isinstance(node.get("photo"), list)
-            and node["photo"]
-        ):
-
+        if t == "photo" and isinstance(node.get("photo"), list) and node["photo"]:
             photo = node["photo"][-1]
 
             if isinstance(photo, dict) and photo.get("file_id"):
-
-                out.append(
-                    ("photo", photo["file_id"])
-                )
+                out.append(("photo", photo["file_id"]))
 
             return
 
         if t in ("video", "animation"):
-
             obj = node.get(t)
 
             if isinstance(obj, dict) and obj.get("file_id"):
-
-                out.append(
-                    (t, obj["file_id"])
-                )
+                out.append((t, obj["file_id"]))
 
                 return
 
         for value in node.values():
-
             collect_media(
                 value,
                 out,
             )
 
     elif isinstance(node, list):
-
         for value in node:
-
             collect_media(
                 value,
                 out,
@@ -1102,24 +1100,17 @@ def collect_types(
 ):
 
     if isinstance(node, dict):
-
         if isinstance(node.get("type"), str):
-
-            found.add(
-                node["type"]
-            )
+            found.add(node["type"])
 
         for value in node.values():
-
             collect_types(
                 value,
                 found,
             )
 
     elif isinstance(node, list):
-
         for value in node:
-
             collect_types(
                 value,
                 found,
@@ -1133,9 +1124,7 @@ def publish_items(m, items, prefix=""):
     enqueue(m, items, limit=limit, prefix=prefix)
 
 
-@dp.message(
-    lambda m: get_rich(m) is not None
-)
+@dp.message(lambda m: get_rich(m) is not None)
 async def on_rich(m: Message):
 
     if not is_admin(m):
@@ -1151,7 +1140,6 @@ async def on_rich(m: Message):
     )
 
     if not items:
-
         types = set()
 
         collect_types(
@@ -1159,78 +1147,57 @@ async def on_rich(m: Message):
             types,
         )
 
-        logging.info(
+        logger.info(
             "rich message without media: %s",
             rich,
         )
 
         await m.answer(
-            "❌ В этом посте не нашёл картинок. Типы блоков: "
-            + (", ".join(sorted(types)) or "нет")
+            "❌ В этом посте не нашёл картинок. Типы блоков: " + (", ".join(sorted(types)) or "нет")
         )
 
         return
 
     try:
-
         publish_items(m, items)
 
-        await m.answer(
-            f"В очереди файлов: {len(items)}"
-        )
+        await m.answer(f"В очереди файлов: {len(items)}")
 
     except Exception as e:
+        logger.exception("rich repost failed")
 
-        logging.exception(
-            "rich repost failed"
-        )
-
-        await m.answer(
-            f"❌ Ошибка: {e}"
-        )
+        await m.answer(f"❌ Ошибка: {html.escape(str(e))}")
 
 
 # ============================================================
 # ССЫЛКИ T.ME
 # ============================================================
 
-LINK_RE = re.compile(
-    r"https?://(?:www\.)?t\.me/(?:c/(\d+)|([A-Za-z0-9_]{4,}))/(\d+)"
-)
+LINK_RE = re.compile(r"https?://(?:www\.)?t\.me/(?:c/(\d+)|([A-Za-z0-9_]{4,}))/(\d+)")
 
 MEDIA_RE = re.compile(
     r"tgme_widget_message_photo_wrap[^>]*?background-image:url\('([^']+)'\)"
     r"|(<video[^>]*>)"
 )
 
-SRC_RE = re.compile(
-    r'\ssrc="([^"]+)"'
-)
+SRC_RE = re.compile(r'\ssrc="([^"]+)"')
 
 
 async def fetch_media(
     username: str,
     msg_id: str,
 ):
-
     """
     Возвращает список:
     [(kind, bytes)]
     kind: photo / video / animation
     """
 
-    url = (
-        f"https://t.me/{username}/{msg_id}"
-        "?embed=1&mode=tme"
-    )
+    url = f"https://t.me/{username}/{msg_id}?embed=1&mode=tme"
 
-    timeout = aiohttp.ClientTimeout(
-        total=120
-    )
+    timeout = aiohttp.ClientTimeout(total=120)
 
-    headers = {
-        "User-Agent": "Mozilla/5.0"
-    }
+    headers = {"User-Agent": "Mozilla/5.0"}
 
     result = []
 
@@ -1240,26 +1207,21 @@ async def fetch_media(
         headers=headers,
         timeout=timeout,
     ) as session:
-
         async with session.get(url) as response:
-
             if response.status != 200:
                 return []
 
             page = await response.text()
 
         for mt in MEDIA_RE.finditer(page):
-
             photo, tag = mt.groups()
 
             if photo:
-
                 kind = "photo"
 
                 src = photo
 
             else:
-
                 sm = SRC_RE.search(tag)
 
                 if not sm:
@@ -1267,11 +1229,7 @@ async def fetch_media(
 
                 src = sm.group(1)
 
-                kind = (
-                    "animation"
-                    if " loop" in tag
-                    else "video"
-                )
+                kind = "animation" if " loop" in tag else "video"
 
             src = html.unescape(src)
 
@@ -1281,27 +1239,22 @@ async def fetch_media(
             seen.add(src)
 
             async with session.get(src) as response:
-
                 if response.status != 200:
                     continue
 
                 data = await response.read()
 
             if len(data) > MAX_UPLOAD:
+                raise ValueError("Файл больше 50 МБ")
 
-                raise ValueError(
-                    "Файл больше 50 МБ"
-                )
-
-            result.append(
-                (kind, data)
-            )
+            result.append((kind, data))
 
     return result
 
 
 async def repost_link(
-    m, prefix,
+    m,
+    prefix,
     priv_id,
     username,
     msg_id,
@@ -1309,19 +1262,14 @@ async def repost_link(
 
     # Публичный канал: скачиваем файлы и отправляем заново.
     if username:
-
         try:
-
             items = await fetch_media(
                 username,
                 msg_id,
             )
 
         except Exception:
-
-            logging.exception(
-                "fetch_media failed, пробую copy_message"
-            )
+            logger.exception("fetch_media failed, пробую copy_message")
 
             items = []
 
@@ -1330,20 +1278,12 @@ async def repost_link(
             return
 
     # Запасной вариант: copy_message.
-    from_chat = (
-        f"@{username}"
-        if username
-        else int(f"-100{priv_id}")
-    )
+    from_chat = f"@{username}" if username else int(f"-100{priv_id}")
 
     enqueue(m, [("copy", f"{from_chat}:{msg_id}")], prefix=prefix)
 
 
-@dp.message(
-    F.text.func(
-        lambda t: bool(LINK_RE.search(t))
-    )
-)
+@dp.message(F.text.func(lambda t: bool(LINK_RE.search(t))))
 async def on_link(m: Message):
 
     if not is_admin(m):
@@ -1352,11 +1292,10 @@ async def on_link(m: Message):
     done = 0
 
     for index, (priv_id, username, msg_id) in enumerate(LINK_RE.findall(m.text)):
-
         try:
-
             await repost_link(
-                m, f"{index}:",
+                m,
+                f"{index}:",
                 priv_id,
                 username,
                 msg_id,
@@ -1365,20 +1304,12 @@ async def on_link(m: Message):
             done += 1
 
         except Exception as e:
+            logger.exception("link repost failed")
 
-            logging.exception(
-                "link repost failed"
-            )
-
-            await m.answer(
-                f"❌ {username or priv_id}/{msg_id}: {e}"
-            )
+            await m.answer(f"❌ {username or priv_id}/{msg_id}: {e}")
 
     if done:
-
-        await m.answer(
-            f"В очереди постов: {done}"
-        )
+        await m.answer(f"В очереди постов: {done}")
 
 
 # ============================================================
@@ -1387,7 +1318,7 @@ async def on_link(m: Message):
 
 META_RE = re.compile(
     r"<meta\s[^>]*>",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -1398,14 +1329,11 @@ def get_preview_url(m: Message):
     if lpo and lpo.url:
         return lpo.url
 
-    for ent in (m.entities or []):
-
+    for ent in m.entities or []:
         if ent.type == "text_link" and ent.url:
-
             return ent.url
 
         if ent.type == "url":
-
             return ent.extract_from(m.text)
 
     return None
@@ -1417,7 +1345,6 @@ async def download(
 ):
 
     async with session.get(link) as response:
-
         if response.status != 200:
             return None, None
 
@@ -1429,48 +1356,35 @@ async def download(
         data = await response.read()
 
     if len(data) > MAX_UPLOAD:
-
-        raise ValueError(
-            "Файл больше 50 МБ"
-        )
+        raise ValueError("Файл больше 50 МБ")
 
     if ctype.startswith("image/gif"):
-
         return "animation", data
 
     if ctype.startswith("image/"):
-
         return "photo", data
 
     if ctype.startswith("video/"):
-
         return "video", data
 
     return None, None
 
 
 async def fetch_remote(url: str):
-
     """
     Ссылка на файл или страницу с og:image / og:video.
     """
 
-    timeout = aiohttp.ClientTimeout(
-        total=60
-    )
+    timeout = aiohttp.ClientTimeout(total=60)
 
-    headers = {
-        "User-Agent": "Mozilla/5.0"
-    }
+    headers = {"User-Agent": "Mozilla/5.0"}
 
     async with aiohttp.ClientSession(
         headers=headers,
         timeout=timeout,
     ) as session:
-
         # Ссылка сразу на файл.
         async with session.get(url) as response:
-
             if response.status != 200:
                 return None, None
 
@@ -1479,14 +1393,9 @@ async def fetch_remote(url: str):
                 "",
             ).lower()
 
-            page = (
-                await response.text(errors="ignore")
-                if "html" in ctype
-                else None
-            )
+            page = await response.text(errors="ignore") if "html" in ctype else None
 
         if page is None:
-
             return await download(
                 session,
                 url,
@@ -1497,17 +1406,16 @@ async def fetch_remote(url: str):
         vid = None
 
         for tag in META_RE.findall(page):
-
             prop = re.search(
                 r'(?:property|name)="og:(image|video)"',
                 tag,
-                re.I,
+                re.IGNORECASE,
             )
 
             cont = re.search(
                 r'content="([^"]+)"',
                 tag,
-                re.I,
+                re.IGNORECASE,
             )
 
             if not prop or not cont:
@@ -1518,18 +1426,10 @@ async def fetch_remote(url: str):
                 html.unescape(cont.group(1)),
             )
 
-            if (
-                prop.group(1).lower() == "video"
-                and not vid
-            ):
-
+            if prop.group(1).lower() == "video" and not vid:
                 vid = link
 
-            elif (
-                prop.group(1).lower() == "image"
-                and not img
-            ):
-
+            elif prop.group(1).lower() == "image" and not img:
                 img = link
 
         link = vid or img
@@ -1555,14 +1455,10 @@ async def on_text_with_preview(m: Message):
     url = get_preview_url(m)
 
     try:
-
         kind, data = await fetch_remote(url)
 
         if not data:
-
-            await m.answer(
-                f"❌ Не нашёл картинку или видео по ссылке: {url}"
-            )
+            await m.answer(f"❌ Не нашёл картинку или видео по ссылке: {url}")
 
             return
 
@@ -1570,14 +1466,9 @@ async def on_text_with_preview(m: Message):
         await m.answer("Добавлено в очередь")
 
     except Exception as e:
+        logger.exception("preview repost failed")
 
-        logging.exception(
-            "preview repost failed"
-        )
-
-        await m.answer(
-            f"❌ Ошибка: {e}"
-        )
+        await m.answer(f"❌ Ошибка: {html.escape(str(e))}")
 
 
 # ============================================================
@@ -1585,20 +1476,14 @@ async def on_text_with_preview(m: Message):
 # Этот обработчик должен находиться последним.
 # ============================================================
 
+
 @dp.message()
 async def fallback(m: Message):
 
-    uid = (
-        m.from_user.id
-        if m.from_user
-        else None
-    )
+    uid = m.from_user.id if m.from_user else None
 
     if not is_admin(m):
-
-        await m.answer(
-            f"⛔ Нет доступа. Твой ID: {uid}"
-        )
+        await m.answer(f"⛔ Нет доступа. Твой ID: {uid}")
 
         return
 
@@ -1614,58 +1499,63 @@ async def fallback(m: Message):
 # ЗАПУСК
 # ============================================================
 
+
 async def main():
+    global bot
+    if not TOKEN:
+        raise SystemExit("Задай SHIMARIN_TOKEN или укажи TOKEN в bot.py.")
+    bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 
-    await bot.set_my_commands([
-        BotCommand(
-            command="start",
-            description="Справка",
-        ),
-        BotCommand(
-            command="settings",
-            description="⚙️ Настройки канала",
-        ),
-        BotCommand(
-            command="caption",
-            description="Задать подпись",
-        ),
-        BotCommand(
-            command="every",
-            description="Подпись каждому N-му посту",
-        ),
-        BotCommand(
-            command="group",
-            description="Картинок в группе (1–10)",
-        ),
-        BotCommand(
-            command="delay",
-            description="Задержка отправки в канал",
-        ),
-        BotCommand(
-            command="nocaption",
-            description="Отключить подпись",
-        ),
-        BotCommand(
-            command="status",
-            description="Текущие настройки",
-        ),
-        BotCommand(
-            command="publish",
-            description="Опубликовать N картинок и остановиться",
-        ),
-        BotCommand(
-            command="queue",
-            description="Состояние очереди",
-        ),
-        BotCommand(
-            command="test",
-            description="Проверить доступ к каналу",
-        ),
-    ])
-
-    logging.info(
-        "Бот запущен"
+    await bot.set_my_commands(
+        [
+            BotCommand(
+                command="start",
+                description="Справка",
+            ),
+            BotCommand(
+                command="settings",
+                description="⚙️ Настройки канала",
+            ),
+            BotCommand(
+                command="caption",
+                description="Задать подпись",
+            ),
+            BotCommand(
+                command="every",
+                description="Подпись каждому N-му посту",
+            ),
+            BotCommand(
+                command="group",
+                description="Картинок в группе (1–10)",
+            ),
+            BotCommand(
+                command="delay",
+                description="Задержка отправки в канал",
+            ),
+            BotCommand(
+                command="nocaption",
+                description="Отключить подпись",
+            ),
+            BotCommand(
+                command="status",
+                description="Текущие настройки",
+            ),
+            BotCommand(
+                command="publish",
+                description="Опубликовать N картинок и остановиться",
+            ),
+            BotCommand(
+                command="queue",
+                description="Состояние очереди",
+            ),
+            BotCommand(
+                command="test",
+                description="Проверить доступ к каналу",
+            ),
+        ]
     )
+
+    logger.info("Команды зарегистрированы")
 
     global queue, changed
     queue = Queue("queue.sqlite3", bot.id, CHANNEL_ID, unknown_mode())
@@ -1681,5 +1571,4 @@ async def main():
 
 
 if __name__ == "__main__":
-
     asyncio.run(main())

@@ -5,11 +5,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from aiogram import Bot
 from aiogram.exceptions import TelegramRetryAfter
 
-# В репозитории TOKEN пуст. Сетевой транспорт в каждом тесте заменён.
-with patch("aiogram.client.bot.validate_token", return_value=True):
-    import bot as app
+import bot as app
 
 
 class GroupTests(unittest.IsolatedAsyncioTestCase):
@@ -17,16 +16,26 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.send = AsyncMock()
-        self.m = SimpleNamespace(chat=SimpleNamespace(id=1), from_user=SimpleNamespace(id=2),
-                                 answer=AsyncMock())
+        self.bot = Bot("12345:local")
+        self.m = SimpleNamespace(
+            chat=SimpleNamespace(id=1), from_user=SimpleNamespace(id=2), answer=AsyncMock()
+        )
         self.seq = 0
         queue = app.Queue(Path(tmp.name) / "test.db", 1, "test")
         self.addCleanup(queue.db.close)
         for mock in (
-            patch.multiple(app, SETTINGS_FILE=str(Path(tmp.name) / "settings.json"),
-                           ADMINS={2}, ALBUM_WAIT=0.02, POST_GAP=0, queue=queue,
-                           changed=asyncio.Event(), _last_send=0),
-            patch.object(app.bot.session, "make_request", self.send),
+            patch.multiple(
+                app,
+                bot=self.bot,
+                SETTINGS_FILE=str(Path(tmp.name) / "settings.json"),
+                ADMINS={2},
+                ALBUM_WAIT=0.02,
+                POST_GAP=0,
+                queue=queue,
+                changed=asyncio.Event(),
+                _last_send=0,
+            ),
+            patch.object(self.bot.session, "make_request", self.send),
         ):
             mock.start()
             self.addCleanup(mock.stop)
@@ -62,7 +71,7 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([x.photo for x in self.methods()], ["0", "1", "2"])
 
     async def test_document_and_caption(self):
-        app.save_settings(dict(group_size=2, every=2, caption="test"))
+        app.save_settings({"group_size": 2, "every": 2, "caption": "test"})
         await self.burst(5, "document")
         a, b, c = self.methods()
         self.assertIsInstance(a.media[0], app.InputMediaDocument)
@@ -80,16 +89,19 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([x.media for x in self.methods()[0].media], ["a", "b"])
 
     async def test_retry(self):
-        self.send.side_effect = [TelegramRetryAfter(
-            method=app.SendPhoto(chat_id=1, photo="a"), message="retry", retry_after=0
-        ), []]
+        self.send.side_effect = [
+            TelegramRetryAfter(
+                method=app.SendPhoto(chat_id=1, photo="a"), message="retry", retry_after=0
+            ),
+            [],
+        ]
         await self.burst(2)
         a, b = self.methods()
         self.assertIs(a, b)
         self.assertEqual(app.load_settings()["counter"], 1)
 
     async def test_existing_album(self):
-        app.save_settings(dict(group_size=3))
+        app.save_settings({"group_size": 3})
         self.m.message_id = 1
         app.publish_items(self.m, [("photo", str(i)) for i in range(4)])
         await app.drain()
@@ -130,8 +142,10 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         app.save_option("group_size", 1)
         self.image("a")
         self.image("b")
-        self.send.side_effect = [TimeoutError(), app.TelegramBadRequest(
-            method=app.SendPhoto(chat_id=1, photo="b"), message="bad file")]
+        self.send.side_effect = [
+            TimeoutError(),
+            app.TelegramBadRequest(method=app.SendPhoto(chat_id=1, photo="b"), message="bad file"),
+        ]
         with self.assertLogs(level="ERROR"):
             await app.drain()
         self.assertEqual(app.queue.counts(), {"failed": 1})
