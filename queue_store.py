@@ -1,0 +1,182 @@
+"""Persistent FIFO for a single bot and destination. One row per media item."""
+import base64
+import json
+import re
+import sqlite3
+import time
+from uuid import uuid4
+
+MAX_BACKUP = 19 * 1024 * 1024
+FIELDS = "chat_id,user_id,message_id,part,media_type,file_id,content,created_at"
+KINDS = {"photo", "video", "animation", "document", "copy"}
+
+
+class Queue:
+    def __init__(self, path, bot_id, channel):
+        self.owner = [bot_id, str(channel)]
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS config(owner TEXT PRIMARY KEY, paused INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS queue(
+                id INTEGER PRIMARY KEY, group_id TEXT NOT NULL,
+                chat_id INTEGER, user_id INTEGER, message_id INTEGER, part TEXT,
+                media_type TEXT, file_id TEXT, content BLOB, created_at INTEGER,
+                status TEXT DEFAULT 'pending', batch TEXT, capacity INTEGER,
+                ready REAL DEFAULT 0, error TEXT,
+                UNIQUE(chat_id,message_id,part)
+            );
+            CREATE INDEX IF NOT EXISTS fifo ON queue(status,id);
+            CREATE INDEX IF NOT EXISTS groups_idx ON queue(group_id);
+            CREATE INDEX IF NOT EXISTS open_batches ON queue(batch) WHERE batch IS NOT NULL;
+        """)
+        with self.db:
+            self.db.execute("INSERT INTO config(owner) SELECT ? WHERE NOT EXISTS(SELECT 1 FROM config)",
+                            (json.dumps(self.owner),))
+            if json.loads(self.one("SELECT owner FROM config")[0]) != self.owner:
+                raise ValueError("Очередь принадлежит другому боту или каналу")
+            self.db.execute("UPDATE queue SET status='review' WHERE status='sending'")
+
+    def one(self, sql, args=()):
+        return self.db.execute(sql, args).fetchone()
+
+    @property
+    def paused(self):
+        return bool(self.one("SELECT paused FROM config")[0])
+
+    def pause(self, value):
+        with self.db:
+            self.db.execute("UPDATE config SET paused=?", (value,))
+
+    def counts(self):
+        return dict(self.db.execute(
+            "SELECT status,count(DISTINCT group_id) FROM queue WHERE status!='sent' GROUP BY status"))
+
+    def seal(self):
+        with self.db:
+            self.db.execute("UPDATE queue SET batch=NULL,ready=0 WHERE status='pending' AND batch LIKE 'auto:%'")
+
+    def add(self, chat, user, message, items, limit, wait, album=None, prefix="", auto=False):
+        now = time.time()
+        with self.db:
+            group = None
+            for index, (kind, value) in enumerate(items):
+                part = f"{prefix}{index}"
+                if self.one("SELECT 1 FROM queue WHERE chat_id=? AND message_id=? AND part=?",
+                            (chat, message, part)):
+                    continue
+                batch = None
+                capacity = limit
+                if album:
+                    batch = f"album:{chat}:{user}:{album}"
+                    capacity = 10
+                elif auto and limit > 1:
+                    batch = f"auto:{chat}:{user}:{kind}"
+                if batch:
+                    row = self.one(
+                        "SELECT group_id FROM queue WHERE status='pending' AND batch=? "
+                        "AND (? OR id=(SELECT max(id) FROM queue)) ORDER BY id DESC LIMIT 1",
+                        (batch, bool(album)))
+                    group = row[0] if row else None
+                if group is None or (not batch and index % capacity == 0):
+                    group = uuid4().hex
+                blob = isinstance(value, bytes)
+                self.db.execute(f"INSERT INTO queue(group_id,{FIELDS},batch,capacity,ready) "
+                                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (group, chat, user, message, part, kind, None if blob else value,
+                                 value if blob else None, int(now), batch, limit, now + wait if batch else 0))
+                if batch and self.one("SELECT count(*) FROM queue WHERE group_id=?", (group,))[0] >= capacity:
+                    self.db.execute("UPDATE queue SET batch=NULL,ready=0 WHERE group_id=?", (group,))
+
+    def head(self):
+        return self.one("SELECT group_id,ready FROM queue WHERE status='pending' ORDER BY id LIMIT 1")
+
+    def claim(self, group):
+        with self.db:
+            rows = list(self.db.execute("SELECT * FROM queue WHERE group_id=? AND status='pending' ORDER BY id", (group,)))
+            if not rows:
+                return []
+            limit = rows[0]["capacity"] if all(r["media_type"] == "photo" for r in rows) else 10
+            if len(rows) > limit:
+                self.db.execute("UPDATE queue SET group_id=?,batch=NULL,ready=0 WHERE group_id=? AND id>?",
+                                (uuid4().hex, group, rows[limit-1]["id"]))
+            self.db.execute("UPDATE queue SET status='sending',batch=NULL WHERE group_id=?", (group,))
+            return rows[:limit]
+
+    def finish(self, group, status, error=None):
+        with self.db:
+            self.db.execute("UPDATE queue SET status=?,error=?,ready=0,batch=NULL,"
+                            "content=CASE WHEN ?='sent' THEN NULL ELSE content END WHERE group_id=?",
+                            (status, error, status, group))
+
+    def issue(self):
+        return self.one("SELECT id,group_id,status,message_id,error,created_at,user_id FROM queue "
+                        "WHERE status IN ('review','failed') ORDER BY id LIMIT 1")
+
+    def export(self):
+        groups = {}
+        size = 0
+        for row in self.db.execute(f"SELECT group_id,status,capacity,{FIELDS} FROM queue WHERE status!='sent' ORDER BY id"):
+            status = 'review' if row['status'] == 'sending' else row['status']
+            group = groups.setdefault(row["group_id"], dict(status=status, limit=row["capacity"], items=[]))
+            item = {k: row[k] for k in FIELDS.split(",")}
+            if item["content"] is not None:
+                if len(item["content"]) * 4 // 3 + size > MAX_BACKUP:
+                    raise ValueError("Снимок больше 19 МиБ")
+                item["content"] = base64.b64encode(item["content"]).decode()
+            size += len(json.dumps(item))
+            if size > MAX_BACKUP:
+                raise ValueError("Снимок больше 19 МиБ")
+            group["items"].append(item)
+        data = json.dumps(dict(version=1, owner=self.owner, groups=list(groups.values()))).encode()
+        if len(data) > MAX_BACKUP:
+            raise ValueError("Снимок больше 19 МиБ")
+        return data
+
+    def parse(self, data):
+        if len(data) > MAX_BACKUP:
+            raise ValueError
+        obj = json.loads(data)
+        if type(obj["version"]) is not int or obj["version"] != 1 or obj["owner"] != self.owner or not isinstance(obj["groups"], list):
+            raise ValueError
+        for group in obj["groups"]:
+            items = group["items"]
+            if (type(group["limit"]) is not int or not 1 <= group["limit"] <= 10
+                    or group["status"] not in ("pending", "failed", "review")
+                    or not isinstance(items, list) or not 1 <= len(items) <= 10):
+                raise ValueError
+            kinds = {i["media_type"] for i in items}
+            if not kinds <= KINDS or len(items) > 1 and not (kinds <= {"photo","video"} or kinds == {"document"}):
+                raise ValueError
+            for item in items:
+                for key in ("chat_id", "user_id", "message_id", "created_at"):
+                    if type(item[key]) is not int or not -2**63 < item[key] < 2**63:
+                        raise ValueError
+                if not re.fullmatch(r"[0-9:]{1,64}", item["part"]):
+                    raise ValueError
+                fid = item["file_id"]
+                if item["content"] is not None:
+                    if fid is not None or item["media_type"] not in ("photo","video","animation"):
+                        raise ValueError
+                    item["content"] = base64.b64decode(item["content"], validate=True)
+                    if not item["content"]:
+                        raise ValueError
+                elif item["media_type"] == "copy":
+                    if not re.fullmatch(r"(?:@[a-zA-Z0-9_]{4,32}|-100[0-9]{1,16}):[0-9]{1,10}", fid):
+                        raise ValueError
+                elif not re.fullmatch(r"[A-Za-z0-9_-]{1,1024}", fid):
+                    raise ValueError
+        return obj["groups"]
+
+    def restore(self, groups):
+        added = 0
+        with self.db:
+            for group in groups:
+                gid = uuid4().hex
+                for item in group["items"]:
+                    values = [item[k] for k in FIELDS.split(",")]
+                    added += self.db.execute(
+                        f"INSERT INTO queue(group_id,status,capacity,{FIELDS}) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(chat_id,message_id,part) DO NOTHING",
+                        (gid, group["status"], group["limit"], *values)).rowcount
+        return added

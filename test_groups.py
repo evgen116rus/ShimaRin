@@ -19,16 +19,28 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         self.send = AsyncMock()
         self.m = SimpleNamespace(chat=SimpleNamespace(id=1), from_user=SimpleNamespace(id=2),
                                  answer=AsyncMock())
+        self.seq = 0
+        queue = app.Queue(Path(tmp.name) / "test.db", 1, "test")
+        self.addCleanup(queue.db.close)
         for mock in (
             patch.multiple(app, SETTINGS_FILE=str(Path(tmp.name) / "settings.json"),
-                           ADMINS={2}, ALBUM_WAIT=0.02, POST_GAP=0, _send_lock=asyncio.Lock()),
+                           ADMINS={2}, ALBUM_WAIT=0.02, POST_GAP=0, queue=queue,
+                           changed=asyncio.Event(), _last_send=0),
             patch.object(app.bot.session, "make_request", self.send),
         ):
             mock.start()
             self.addCleanup(mock.stop)
 
     async def burst(self, n, kind="photo"):
-        await asyncio.gather(*(app.enqueue_image(self.m, kind, str(i)) for i in range(n)))
+        for i in range(n):
+            self.image(str(i), kind)
+        await app.drain()
+
+    def image(self, fid, kind="photo", user=2):
+        self.seq += 1
+        self.m.message_id = self.seq
+        self.m.from_user.id = user
+        app.enqueue(self.m, [(kind, fid)], limit=app.get_group_size(), auto=True)
 
     def methods(self):
         return [call.args[1] for call in self.send.await_args_list]
@@ -39,8 +51,8 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([len(g.media) for g in groups], [10, 10, 3])
         self.assertEqual([x.media for g in groups for x in g.media], list(map(str, range(23))))
         self.assertEqual(app.load_settings()["counter"], 3)
-        self.assertEqual(self.m.answer.await_count, 3)
-        self.assertEqual(app.get_queue_status(), (0, False, 0))
+        self.assertEqual(self.send.await_count, 3)
+        self.assertEqual(app.queue.counts(), {})
 
     async def test_command(self):
         for value in ("1", "0", "11", "1.5", None):
@@ -59,11 +71,12 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(c.document, "4")
 
     async def test_queued_images(self):
-        async with app._send_lock:
-            first = asyncio.create_task(app.enqueue_image(self.m, "photo", "a"))
-            await asyncio.sleep(0.04)
-            await app.enqueue_image(self.m, "photo", "b")
-        await first
+        app.queue.pause(True)
+        self.image("a")
+        await asyncio.sleep(0.04)
+        self.image("b")
+        app.queue.pause(False)
+        await app.drain()
         self.assertEqual([x.media for x in self.methods()[0].media], ["a", "b"])
 
     async def test_retry(self):
@@ -77,17 +90,18 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_existing_album(self):
         app.save_settings(dict(group_size=3))
-        await app.publish_items([("photo", str(i)) for i in range(4)])
+        self.m.message_id = 1
+        app.publish_items(self.m, [("photo", str(i)) for i in range(4)])
+        await app.drain()
         a, b = self.methods()
         self.assertEqual(len(a.media), 3)
         self.assertEqual(b.photo, "3")
 
     async def test_separate_senders_and_types(self):
-        other = SimpleNamespace(chat=self.m.chat, from_user=SimpleNamespace(id=3),
-                                answer=AsyncMock())
-        await asyncio.gather(app.enqueue_image(self.m, "photo", "a"),
-                             app.enqueue_image(other, "photo", "b"),
-                             app.enqueue_image(other, "document", "c"))
+        self.image("a")
+        self.image("b", user=3)
+        self.image("c", "document", user=3)
+        await app.drain()
         a, b, c = self.methods()
         self.assertEqual([a.photo, b.photo, c.document], ["a", "b", "c"])
 
@@ -95,7 +109,7 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         self.send.side_effect = [RuntimeError("failed"), []]
         with self.assertLogs(level="ERROR"):
             await self.burst(2)
-        self.assertIn("failed", self.m.answer.await_args.args[0])
+        self.assertEqual(app.queue.counts(), {"review": 1})
         await self.burst(1)
         self.assertEqual(self.methods()[-1].photo, "0")
-        self.assertEqual(app.get_queue_status(), (0, False, 0))
+        self.assertEqual(app.queue.counts(), {"review": 1})

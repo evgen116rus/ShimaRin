@@ -4,7 +4,8 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass, field
+from uuid import uuid4
+from queue_store import Queue, MAX_BACKUP
 
 from urllib.parse import urljoin
 
@@ -13,9 +14,9 @@ import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command, CommandObject
-from aiogram.methods import SendDocument, SendMediaGroup, SendPhoto
+from aiogram.methods import SendDocument, SendMediaGroup, SendPhoto, SendAnimation, SendVideo, CopyMessage
 from aiogram.types import (
     InputMediaDocument,
     BotCommand,
@@ -83,181 +84,105 @@ dp = Dispatcher()
 # ОЧЕРЕДЬ И ЗАЩИТА ОТ FLOOD CONTROL
 # ============================================================
 
-SEND_METHODS = {
-    "sendPhoto",
-    "sendVideo",
-    "sendAnimation",
-    "sendDocument",
-    "sendMediaGroup",
-    "copyMessage",
-}
-
-_send_lock = asyncio.Lock()
-
+queue = None
+changed = None
 _last_send = 0.0
-
-_pending_sends = 0
-
-_active_send = False
-
-
-@dataclass
-class ImageBatch:
-    key: tuple
-    limit: int
-    files: list[str] = field(default_factory=list)
-    ready: asyncio.Event = field(default_factory=asyncio.Event)
-    deadline: float = field(default_factory=lambda: time.monotonic() + ALBUM_WAIT)
-
-    async def finish(self, method):
-        global _open_batch
-        # Пока запрос ждёт своей очереди или /delay, к нему можно добавить фото.
-        if not self.ready.is_set():
-            try:
-                await asyncio.wait_for(self.ready.wait(), self.deadline - time.monotonic())
-            except asyncio.TimeoutError:
-                pass
-        if _open_batch is self:
-            _open_batch = None
-
-        if len(self.files) == 1:
-            return method
-        media_type = InputMediaDocument if self.key[-1] == "document" else InputMediaPhoto
-        return SendMediaGroup(
-            chat_id=method.chat_id,
-            media=[
-                media_type(media=fid, caption=method.caption if i == 0 else None)
-                for i, fid in enumerate(self.files)
-            ],
-        )
-
-
-_open_batch = None
-_image_requests: dict[int, ImageBatch] = {}
 
 
 def close_batch():
-    global _open_batch
-    if _open_batch is not None:
-        _open_batch.ready.set()
-        _open_batch = None
+    if queue is not None:
+        queue.seal()
+        changed.set()
 
 
-def get_queue_status():
-    waiting = _pending_sends
-    active = _active_send
-    total = waiting + int(active)
-
-    return waiting, active, total
+def enqueue(m, items, *, limit=1, album=None, prefix="", auto=False):
+    queue.add(m.chat.id, m.from_user.id if m.from_user else 0, m.message_id,
+              items, limit, ALBUM_WAIT, album, prefix, auto)
+    changed.set()
 
 
-async def flood_guard(make_request, bot, method):
-    """
-    Последовательная отправка публикаций в канал.
-    Учитывает дополнительную задержку и ограничения Telegram.
-    """
+def build_request(rows, caption):
+    media = []
+    for i, row in enumerate(rows):
+        kind = row["media_type"]
+        fid = row["file_id"]
+        if kind == "copy":
+            chat, message = fid.split(":")
+            return CopyMessage(chat_id=CHANNEL_ID, from_chat_id=chat if chat.startswith("@") else int(chat),
+                               message_id=int(message), caption=caption or "")
+        if row["content"] is not None:
+            fid = BufferedInputFile(row["content"], f"{i}.jpg" if kind == "photo" else f"{i}.mp4")
+        if len(rows) == 1:
+            cls = {"photo": SendPhoto, "video": SendVideo, "animation": SendAnimation,
+                   "document": SendDocument}[kind]
+            return cls(chat_id=CHANNEL_ID, caption=caption, **{kind: fid})
+        cls = {"photo": InputMediaPhoto, "video": InputMediaVideo, "document": InputMediaDocument}[kind]
+        media.append(cls(media=fid, caption=caption if i == 0 else None))
+    return SendMediaGroup(chat_id=CHANNEL_ID, media=media)
 
+
+async def deliver(rows):
     global _last_send
-    global _pending_sends
-    global _active_send
-
-    api = getattr(method, "__api_method__", "")
-
-    target_chat = str(
-        getattr(method, "chat_id", "")
-    )
-
-    # Не затрагиваем сообщения, отправляемые не в канал.
-    if (
-        api not in SEND_METHODS
-        or target_chat != str(CHANNEL_ID)
-    ):
-        return await make_request(bot, method)
-
-    batch = _image_requests.get(id(method))
-    if batch is None:
-        close_batch()
-
-    _pending_sends += 1
-
-    queued = True
-
+    gid = rows[0]["group_id"]
     try:
-        async with _send_lock:
-
-            _pending_sends -= 1
-            queued = False
-
-            _active_send = True
-
+        request = build_request(rows, next_caption())
+        for attempt in range(6):
             try:
-                # Дополнительная задержка из /delay
-                send_delay = get_send_delay()
-
-                if send_delay > 0:
-                    logging.info(
-                        "Дополнительная задержка отправки: %s сек.",
-                        send_delay,
-                    )
-
-                    await asyncio.sleep(send_delay)
-
-                # Повторные попытки при ограничениях Telegram
-                for attempt in range(6):
-
-                    wait = POST_GAP - (
-                        time.monotonic() - _last_send
-                    )
-
-                    if wait > 0:
-                        await asyncio.sleep(wait)
-
-                    if batch is not None and attempt == 0:
-                        method = await batch.finish(method)
-
-                    try:
-                        result = await make_request(bot, method)
-
-                        _last_send = time.monotonic()
-
-                        return result
-
-                    except TelegramRetryAfter as e:
-
-                        logging.warning(
-                            "Flood control. Ожидание %s сек.",
-                            e.retry_after,
-                        )
-
-                        if attempt == 5:
-                            raise
-
-                        await asyncio.sleep(
-                            e.retry_after + 1
-                        )
-
-                        _last_send = time.monotonic()
-
-            finally:
-                _active_send = False
-
-    finally:
-        if queued:
-            _pending_sends -= 1
+                await bot(request)
+                break
+            except TelegramRetryAfter as exc:
+                if attempt == 5:
+                    raise
+                await asyncio.sleep(exc.retry_after + 1)
+    except Exception as exc:
+        logging.exception("Publication failed %s", gid)
+        status = "failed" if isinstance(exc, (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter)) else "review"
+        queue.finish(gid, status, type(exc).__name__)
+        note = f"⚠️ Отправка №{rows[0]['id']} требует проверки. Открой /queue."
+    else:
+        queue.finish(gid, "sent")
+        note = f"✅ Опубликовано файлов: {len(rows)}"
+    _last_send = time.monotonic()
+    first = rows[0]
+    if first["chat_id"] == first["user_id"] and first["user_id"] in ADMINS:
+        try:
+            await bot.send_message(first["chat_id"], note)
+        except Exception:
+            logging.exception("Queue notification failed")
 
 
-bot.session.middleware(flood_guard)
+async def drain():
+    while not queue.paused and (head := queue.head()):
+        gid = head["group_id"]
+        deadline = max(_last_send + POST_GAP, time.monotonic() + get_send_delay())
+        while not queue.paused:
+            head = queue.head()
+            if not head or head["group_id"] != gid:
+                break
+            remaining = max(deadline - time.monotonic(), head["ready"] - time.time())
+            if remaining <= 0:
+                rows = queue.claim(gid)
+                if rows:
+                    await deliver(rows)
+                break
+            changed.clear()
+            try:
+                await asyncio.wait_for(changed.wait(), remaining)
+            except asyncio.TimeoutError:
+                pass
 
-# ============================================================
-# АЛЬБОМЫ
-# ============================================================
 
-albums = {}
+async def worker():
+    while True:
+        changed.clear()
+        try:
+            await drain()
+        except Exception:
+            logging.exception("Queue worker error")
+            await asyncio.sleep(5)
+            continue
+        await changed.wait()
 
-
-# ============================================================
-# НАСТРОЙКИ И ПОДПИСЬ
-# ============================================================
 
 def load_settings() -> dict:
 
@@ -447,6 +372,7 @@ def settings_view(page="home"):
         [button(f"⏱ Задержка · {get_send_delay():g} с", "delay")],
         [button(f"🔁 Частота подписи · 1 из {get_every()}", "every")],
         [button(f"✍️ Подпись · {state}", "caption")],
+        [queue_button("📬 Очередь", "show")],
         [button("Закрыть", "close")],
     )
 
@@ -827,21 +753,136 @@ async def set_group(m: Message, command: CommandObject):
     await m.answer(f"Картинок в группе: {arg}")
 
 
+def queue_button(text, action):
+    return InlineKeyboardButton(text=text, callback_data="q:" + action)
+
+
+def queue_view():
+    counts = queue.counts()
+    state = "на паузе" if queue.paused else "работает"
+    text = (f"📬 <b>Очередь {state}</b>\n"
+            f"Ожидают групп: {counts.get('pending', 0)}\n"
+            f"Отправляется: {counts.get('sending', 0)}\n"
+            f"Ошибок: {counts.get('failed', 0)} · Проверить: {counts.get('review', 0)}")
+    rows = [[queue_button("▶️ Продолжить", "resume") if queue.paused else queue_button("⏸ Пауза", "pause"),
+             queue_button("Обновить", "show")],
+            [queue_button("📤 Экспорт", "export"), queue_button("📥 Импорт", "import")]]
+    issue = queue.issue()
+    if issue:
+        gid = issue["group_id"]
+        text += (f"\n\nПроверь в канале группу №{issue['id']} "
+                 f"(отправитель {issue['user_id']}, сообщение {issue['message_id']}).\n"
+                 f"Причина: {issue['error'] or 'результат не подтверждён'}.\n"
+                 "Если пост уже есть, отметь его опубликованным. Повтор может создать дубль.")
+        rows += [[queue_button("Повторить", "retry:" + gid),
+                  queue_button("Уже опубликовано", "sent:" + gid)]]
+    return text, keyboard(*rows)
+
+
+def private_admin(user, chat):
+    return chat.type == "private" and user is not None and user.id in ADMINS
+
+
 @dp.message(Command("queue"))
 async def cmd_queue(m: Message):
-
     if not is_admin(m):
         return
+    if not private_admin(m.from_user, m.chat):
+        await m.answer("Управление очередью доступно в личном чате администратора из ADMINS.")
+        return
+    text, markup = queue_view()
+    await m.answer(text, reply_markup=markup)
 
-    waiting, active, total = get_queue_status()
 
-    await m.answer(
-        "📬 <b>Очередь отправки</b>\n\n"
-        f"⏳ Ожидают отправки: <b>{waiting}</b>\n"
-        f"📤 Сейчас отправляется: "
-        f"<b>{'Да' if active else 'Нет'}</b>\n"
-        f"📊 Всего запросов: <b>{total}</b>"
-    )
+IMPORT_HINT = "Ответь на это сообщение файлом shima-queue.json до 19 МиБ от этого бота. Используй только доверенную копию."
+previews = {}
+
+
+@dp.callback_query(F.data.startswith("q:"))
+async def queue_click(q: CallbackQuery):
+    m = q.message
+    if not isinstance(m, Message) or not private_admin(q.from_user, m.chat):
+        await q.answer("Только в личном чате администратора", show_alert=True)
+        return
+    action, _, arg = q.data[2:].partition(":")
+    await q.answer()
+    if action == "export":
+        try:
+            data = queue.export()
+        except ValueError as exc:
+            await m.answer(f"{exc}. Для переноса останови бота и скопируй queue.sqlite3.")
+            return
+        await m.answer_document(BufferedInputFile(data, "shima-queue.json"),
+                                caption="Неотправленные публикации. Файл содержит ID и медиа. Храни его в секрете.")
+        return
+    if action == "import":
+        await m.answer(IMPORT_HINT, reply_markup=ForceReply(force_reply=True))
+        return
+    if action in ("apply", "cancel"):
+        preview = previews.get(q.from_user.id)
+        if not preview or arg != preview[0] or time.monotonic() > preview[1]:
+            await m.edit_text("Предпросмотр устарел. Загрузи файл заново через /queue.")
+            return
+        del previews[q.from_user.id]
+        if action == "cancel":
+            await m.edit_text("Импорт отменён.")
+            return
+        groups = preview[2]
+        total = sum(len(g["items"]) for g in groups)
+        added = queue.restore(groups)
+        changed.set()
+        await m.edit_text(f"Добавлено файлов: {added}. Пропущено повторов: {total-added}.")
+    elif action in ("pause", "resume"):
+        queue.pause(action == "pause")
+        changed.set()
+    elif action in ("retry", "sent"):
+        issue = queue.issue()
+        if issue and issue["group_id"] == arg:
+            queue.finish(arg, "pending" if action == "retry" else "sent")
+            changed.set()
+    text, markup = queue_view()
+    if action in ("show", "apply"):
+        await m.answer(text, reply_markup=markup)
+    else:
+        try:
+            await m.edit_text(text, reply_markup=markup)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in exc.message:
+                raise
+
+
+def expire_preview(uid, token):
+    if previews.get(uid, (None,))[0] == token:
+        previews.pop(uid)
+
+
+@dp.message(F.document.file_name.endswith(".json"))
+async def queue_file(m: Message):
+    if not private_admin(m.from_user, m.chat):
+        return
+    if not m.document.file_size or m.document.file_size > MAX_BACKUP:
+        await m.answer("Нужен файл до 19 МиБ.")
+        return
+    try:
+        stream = await bot.download(m.document)
+        groups = queue.parse(stream.read(MAX_BACKUP + 1))
+    except (ValueError, KeyError, TypeError, RecursionError, AttributeError):
+        await m.answer("Некорректный снимок или другой бот/канал. Очередь не изменена.")
+        return
+    except Exception:
+        logging.exception("Queue download failed")
+        await m.answer("Не удалось скачать файл. Очередь не изменена.")
+        return
+    token = uuid4().hex
+    uid = m.from_user.id
+    previews[uid] = token, time.monotonic() + 300, groups
+    asyncio.get_running_loop().call_later(300, expire_preview, uid, token)
+    total = sum(len(g["items"]) for g in groups)
+    held = sum(g["status"] != "pending" for g in groups)
+    await m.answer(f"Групп: {len(groups)}, файлов: {total}. Требуют проверки: {held}.\n"
+                   "Добавить в конец без повторов? Если очередь работает, отправка начнётся автоматически.",
+                   reply_markup=keyboard([queue_button("Добавить", "apply:" + token),
+                                          queue_button("Отмена", "cancel:" + token)]))
 
 
 @dp.message(Command("test"))
@@ -875,252 +916,31 @@ async def test(m: Message):
 # АЛЬБОМЫ
 # ============================================================
 
-def make_media(
-    kind: str,
-    media,
-    caption,
-):
-
-    if kind == "video":
-
-        return InputMediaVideo(
-            media=media,
-            caption=caption,
-        )
-
-    return InputMediaPhoto(
-        media=media,
-        caption=caption,
-    )
-
-
-def queue_album(
-    m: Message,
-    kind: str,
-    file_id: str,
-):
-
-    gid = m.media_group_id
-
-    if gid not in albums:
-
-        albums[gid] = []
-
-        asyncio.create_task(
-            send_album(gid, m)
-        )
-
-    albums[gid].append(
-        (kind, file_id)
-    )
-
-
-async def send_album(
-    group_id: str,
-    reply_to: Message,
-):
-
-    await asyncio.sleep(ALBUM_WAIT)
-
-    items = albums.pop(
-        group_id,
-        [],
-    )
-
-    if not items:
-        return
-
-    try:
-        await publish_items(items)
-
-        await reply_to.answer(
-            f"✅ Опубликовано файлов: {len(items)}"
-        )
-
-    except Exception as e:
-
-        logging.exception(
-            "album send failed"
-        )
-
-        await reply_to.answer(
-            f"❌ Ошибка: {e}"
-        )
-
-
-# ============================================================
-# ФОТО / ВИДЕО / GIF / ФАЙЛЫ
-# ============================================================
-
-async def enqueue_image(m: Message, kind: str, file_id: str):
-    global _open_batch
-    key = (m.chat.id, m.from_user.id if m.from_user else None, kind)
-    batch = _open_batch
-    if batch is not None and batch.key == key:
-        batch.files.append(file_id)
-        if len(batch.files) == batch.limit:
-            close_batch()
-        return
-
-    close_batch()
-    batch = ImageBatch(key, get_group_size(), [file_id])
-    request_type = SendPhoto if kind == "photo" else SendDocument
-    try:
-        method = request_type(chat_id=CHANNEL_ID, caption=next_caption(), **{kind: file_id})
-        if batch.limit > 1:
-            _open_batch = batch
-            _image_requests[id(method)] = batch
-        try:
-            await bot(method)
-        finally:
-            _image_requests.pop(id(method), None)
-            if _open_batch is batch:
-                close_batch()
-    except Exception as e:
-        logging.exception("image batch failed")
-        await m.answer(f"❌ Ошибка отправки ({len(batch.files)}): {html.escape(str(e))}")
-        return
-    await m.answer(f"✅ Опубликовано файлов: {len(batch.files)}")
-
-
 @dp.message(F.photo)
-async def on_photo(m: Message):
-
-    if not is_admin(m):
-        return
-
-    file_id = m.photo[-1].file_id
-
-    if m.media_group_id:
-
-        queue_album(
-            m,
-            "photo",
-            file_id,
-        )
-
-        return
-
-    await enqueue_image(m, "photo", file_id)
-
-
 @dp.message(F.video)
-async def on_video(m: Message):
-
-    if not is_admin(m):
-        return
-
-    file_id = m.video.file_id
-
-    if m.media_group_id:
-
-        queue_album(
-            m,
-            "video",
-            file_id,
-        )
-
-        return
-
-    try:
-
-        await bot.send_video(
-            CHANNEL_ID,
-            file_id,
-            caption=next_caption(),
-        )
-
-        await m.answer(
-            "✅ Опубликовано"
-        )
-
-    except Exception as e:
-
-        logging.exception(
-            "send video failed"
-        )
-
-        await m.answer(
-            f"❌ Ошибка: {e}"
-        )
-
-
 @dp.message(F.animation)
-async def on_animation(m: Message):
-
+@dp.message(F.document.mime_type.startswith("image/"))
+@dp.message(F.document.mime_type.startswith("video/"))
+async def on_media(m: Message):
     if not is_admin(m):
         return
-
+    if m.photo:
+        kind, file = "photo", m.photo[-1]
+    elif m.video:
+        kind, file = "video", m.video
+    elif m.animation:
+        kind, file = "animation", m.animation
+    else:
+        kind, file = "document", m.document
+    auto = kind == "photo" or (kind == "document" and file.mime_type.startswith("image/"))
+    album = m.media_group_id if kind in ("photo", "video") else None
     try:
+        enqueue(m, [(kind, file.file_id)], limit=get_group_size() if auto or album else 1,
+                album=album, auto=auto)
+    except Exception:
+        logging.exception("Could not save incoming media")
+        await m.answer("Не удалось записать файл в очередь. Проверь доступ к базе и свободное место.")
 
-        await bot.send_animation(
-            CHANNEL_ID,
-            m.animation.file_id,
-            caption=next_caption(),
-        )
-
-        await m.answer(
-            "✅ Опубликовано"
-        )
-
-    except Exception as e:
-
-        logging.exception(
-            "send animation failed"
-        )
-
-        await m.answer(
-            f"❌ Ошибка: {e}"
-        )
-
-
-@dp.message(
-    F.document
-    & F.document.mime_type.startswith("image/")
-)
-async def on_image_document(m: Message):
-
-    if not is_admin(m):
-        return
-
-    await enqueue_image(m, "document", m.document.file_id)
-
-
-@dp.message(
-    F.document
-    & F.document.mime_type.startswith("video/")
-)
-async def on_video_document(m: Message):
-
-    if not is_admin(m):
-        return
-
-    try:
-
-        await bot.send_document(
-            CHANNEL_ID,
-            m.document.file_id,
-            caption=next_caption(),
-        )
-
-        await m.answer(
-            "✅ Опубликовано"
-        )
-
-    except Exception as e:
-
-        logging.exception(
-            "send video document failed"
-        )
-
-        await m.answer(
-            f"❌ Ошибка: {e}"
-        )
-
-
-# ============================================================
-# ПОСТЫ ИЗ РАСШИРЕННОГО РЕДАКТОРА
-# ============================================================
 
 def get_rich(m: Message):
 
@@ -1226,76 +1046,11 @@ def collect_types(
             )
 
 
-async def publish_items(items: list):
-
-    media_items = [
-        (k, f)
-        for k, f in items
-        if k in ("photo", "video")
-    ]
-
-    animations = [
-        f
-        for k, f in items
-        if k == "animation"
-    ]
-
-    first = True
-
-    size = get_group_size() if all(k == "photo" for k, _ in items) else 10
-    for i in range(0, len(media_items), size):
-        chunk = media_items[i:i + size]
-        caption = next_caption()
-
-        if len(chunk) == 1:
-
-            kind, fid = chunk[0]
-
-            cap = caption
-
-            if kind == "photo":
-
-                await bot.send_photo(
-                    CHANNEL_ID,
-                    fid,
-                    caption=cap,
-                )
-
-            else:
-
-                await bot.send_video(
-                    CHANNEL_ID,
-                    fid,
-                    caption=cap,
-                )
-
-        else:
-
-            media = [
-                make_media(
-                    kind,
-                    fid,
-                    caption if j == 0 else None,
-                )
-                for j, (kind, fid) in enumerate(chunk)
-            ]
-
-            await bot.send_media_group(
-                CHANNEL_ID,
-                media,
-            )
-
-        first = False
-
-    for fid in animations:
-
-        await bot.send_animation(
-            CHANNEL_ID,
-            fid,
-            caption=next_caption() if first else None,
-        )
-
-        first = False
+def publish_items(m, items, prefix=""):
+    limit = get_group_size() if all(k == "photo" for k, _ in items) else 10
+    if any(k == "animation" for k, _ in items):
+        limit = 1
+    enqueue(m, items, limit=limit, prefix=prefix)
 
 
 @dp.message(
@@ -1338,10 +1093,10 @@ async def on_rich(m: Message):
 
     try:
 
-        await publish_items(items)
+        publish_items(m, items)
 
         await m.answer(
-            f"✅ Опубликовано файлов: {len(items)}"
+            f"В очереди файлов: {len(items)}"
         )
 
     except Exception as e:
@@ -1352,51 +1107,6 @@ async def on_rich(m: Message):
 
         await m.answer(
             f"❌ Ошибка: {e}"
-        )
-
-
-# ============================================================
-# ОТПРАВКА СКАЧАННЫХ ФАЙЛОВ
-# ============================================================
-
-async def send_single(
-    kind: str,
-    data: bytes,
-    caption,
-):
-
-    if kind == "photo":
-
-        await bot.send_photo(
-            CHANNEL_ID,
-            BufferedInputFile(
-                data,
-                "image.jpg",
-            ),
-            caption=caption,
-        )
-
-    elif kind == "animation":
-
-        await bot.send_animation(
-            CHANNEL_ID,
-            BufferedInputFile(
-                data,
-                "anim.mp4",
-            ),
-            caption=caption,
-        )
-
-    else:
-
-        await bot.send_video(
-            CHANNEL_ID,
-            BufferedInputFile(
-                data,
-                "video.mp4",
-            ),
-            caption=caption,
-            supports_streaming=True,
         )
 
 
@@ -1511,6 +1221,7 @@ async def fetch_media(
 
 
 async def repost_link(
+    m, prefix,
     priv_id,
     username,
     msg_id,
@@ -1535,15 +1246,7 @@ async def repost_link(
             items = []
 
         if items:
-            if all(k in ("photo", "video") for k, _ in items):
-                await publish_items([
-                    (kind, BufferedInputFile(data, f"{i}.{'jpg' if kind == 'photo' else 'mp4'}"))
-                    for i, (kind, data) in enumerate(items)
-                ])
-            else:
-                caption = next_caption()
-                for i, (kind, data) in enumerate(items):
-                    await send_single(kind, data, caption if i == 0 else None)
+            publish_items(m, items, prefix)
             return
 
     # Запасной вариант: copy_message.
@@ -1553,12 +1256,7 @@ async def repost_link(
         else int(f"-100{priv_id}")
     )
 
-    await bot.copy_message(
-        CHANNEL_ID,
-        from_chat,
-        int(msg_id),
-        caption=next_caption() or "",
-    )
+    enqueue(m, [("copy", f"{from_chat}:{msg_id}")], prefix=prefix)
 
 
 @dp.message(
@@ -1573,11 +1271,12 @@ async def on_link(m: Message):
 
     done = 0
 
-    for priv_id, username, msg_id in LINK_RE.findall(m.text):
+    for index, (priv_id, username, msg_id) in enumerate(LINK_RE.findall(m.text)):
 
         try:
 
             await repost_link(
+                m, f"{index}:",
                 priv_id,
                 username,
                 msg_id,
@@ -1598,7 +1297,7 @@ async def on_link(m: Message):
     if done:
 
         await m.answer(
-            f"✅ Опубликовано постов: {done}"
+            f"В очереди постов: {done}"
         )
 
 
@@ -1787,15 +1486,8 @@ async def on_text_with_preview(m: Message):
 
             return
 
-        await send_single(
-            kind,
-            data,
-            next_caption(),
-        )
-
-        await m.answer(
-            "✅ Опубликовано"
-        )
+        enqueue(m, [(kind, data)])
+        await m.answer("Добавлено в очередь")
 
     except Exception as e:
 
@@ -1891,7 +1583,17 @@ async def main():
         "Бот запущен"
     )
 
-    await dp.start_polling(bot)
+    global queue, changed
+    queue = Queue("queue.sqlite3", bot.id, CHANNEL_ID)
+    changed = asyncio.Event()
+    task = asyncio.create_task(worker())
+    try:
+        await dp.start_polling(bot, close_bot_session=False)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        queue.db.close()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
