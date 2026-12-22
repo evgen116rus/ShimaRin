@@ -33,7 +33,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
     def open(self, name="test.db"):
         if app.queue:
             app.queue.db.close()
-        app.queue = app.Queue(self.path / name, self.bot.id, app.CHANNEL_ID)
+        app.queue = app.Queue(self.path / name, self.bot.id, app.CHANNEL_ID, app.unknown_mode())
         self.addCleanup(app.queue.db.close)
 
     def msg(self, n=1, uid=2):
@@ -74,6 +74,7 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(json.loads(app.queue.export())["groups"])
 
     async def test_uncertain(self):
+        app.save_option("unknown_policy", "review")
         app.queue.add(2, 2, 3, [("video", "vid")], 1, 0)
         gid = app.queue.head()[0]
         app.queue.claim(gid)
@@ -138,10 +139,11 @@ os._exit(23)
             cwd=Path(app.__file__).parent, timeout=15)
         self.assertEqual(proc.returncode, 23)
         self.open("crash.db")
-        self.assertEqual(app.queue.counts(), {"pending": 1, "review": 1})
+        self.assertEqual(app.queue.counts(), {"pending": 2})
         await app.drain()
-        self.assertEqual(self.send.await_args_list[0].args[1].photo, "pending")
-        self.assertEqual(app.queue.counts(), {"review": 1})
+        self.assertEqual([c.args[1].photo for c in self.send.await_args_list[::2]],
+                         ["pending", "uncertain"])
+        self.assertEqual(app.queue.counts(), {})
 
     async def test_worker_and_album_split(self):
         app.save_settings({"group_size": 2})
@@ -163,3 +165,46 @@ os._exit(23)
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def test_policy_buttons(self):
+        async def select(action):
+            return await self.feed(callback_query={
+                "id": "1", "from": self.msg()["from"], "chat_instance": "1",
+                "data": "cfg:unknown" + action, "message": self.msg()
+            })
+        _, menu = await select("")
+        self.assertIn("Возможен дубль", menu.text)
+        self.assertIn("✓ В конец очереди", menu.reply_markup.inline_keyboard[0][0].text)
+        await select(":review")
+        self.assertEqual(app.unknown_mode(), "review")
+        app.queue.add(2, 2, 1, [("photo", b"img")], 1, 0)
+        app.queue.claim(app.queue.head()[0])
+        self.open()
+        self.assertEqual(app.queue.counts(), {"review": 1})
+        await select(":discard")
+        self.assertEqual(app.unknown_mode(), "discard")
+        self.assertEqual(app.queue.counts(), {})
+        self.assertIsNone(app.queue.one("SELECT content FROM queue")[0])
+        self.assertEqual(json.loads(app.queue.export())["groups"], [])
+        await select(":invalid")
+        self.assertEqual(app.unknown_mode(), "discard")
+
+    async def test_import_policy(self):
+        app.queue.add(2, 2, 1, [("photo", "a"), ("photo", "b")], 2, 0)
+        app.queue.claim(app.queue.head()[0])
+        app.queue.add(2, 2, 2, [("photo", "c")], 1, 0)
+        snapshot = app.queue.export()
+        for mode in ("tail", "review", "discard"):
+            self.open(mode + ".db")
+            app.save_option("unknown_policy", mode)
+            preview = await self.upload(snapshot)
+            await self.click(preview.reply_markup.inline_keyboard[0][0].callback_data[2:])
+            self.assertEqual(app.queue.counts(), {
+                "tail": {"pending": 2}, "review": {"pending": 1, "review": 1},
+                "discard": {"pending": 1}
+            }[mode])
+            self.assertEqual(app.queue.claim(app.queue.head()[0])[0]["file_id"], "c")
+            if mode == "tail":
+                rows = app.queue.claim(app.queue.head()[0])
+                self.assertEqual([r["file_id"] for r in rows], ["a", "b"])
+            self.assertEqual(app.queue.restore(app.queue.parse(snapshot), mode), 0)

@@ -106,6 +106,7 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([a.photo, b.photo, c.document], ["a", "b", "c"])
 
     async def test_failure_releases_queue(self):
+        app.save_option("unknown_policy", "review")
         self.send.side_effect = [RuntimeError("failed"), []]
         with self.assertLogs(level="ERROR"):
             await self.burst(2)
@@ -113,3 +114,25 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         await self.burst(1)
         self.assertEqual(self.methods()[-1].photo, "0")
         self.assertEqual(app.queue.counts(), {"review": 1})
+
+    async def test_auto_retry_order(self):
+        app.save_option("group_size", 1)
+        self.image("a")
+        self.image("b")
+        self.send.side_effect = [TimeoutError(), [], []]
+        with self.assertLogs(level="ERROR"):
+            await asyncio.wait_for(app.drain(), 2)
+        self.assertEqual([x.photo for x in self.methods()], ["a", "b", "a"])
+        self.assertEqual(app.queue.counts(), {})
+
+    async def test_discard_and_known_error(self):
+        app.save_option("unknown_policy", "discard")
+        app.save_option("group_size", 1)
+        self.image("a")
+        self.image("b")
+        self.send.side_effect = [TimeoutError(), app.TelegramBadRequest(
+            method=app.SendPhoto(chat_id=1, photo="b"), message="bad file")]
+        with self.assertLogs(level="ERROR"):
+            await app.drain()
+        self.assertEqual(app.queue.counts(), {"failed": 1})
+        self.assertEqual([x.photo for x in self.methods()], ["a", "b"])

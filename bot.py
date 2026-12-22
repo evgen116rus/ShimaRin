@@ -124,6 +124,7 @@ def build_request(rows, caption):
 async def deliver(rows):
     global _last_send
     gid = rows[0]["group_id"]
+    request = None
     try:
         request = build_request(rows, next_caption())
         for attempt in range(6):
@@ -136,9 +137,16 @@ async def deliver(rows):
                 await asyncio.sleep(exc.retry_after + 1)
     except Exception as exc:
         logging.exception("Publication failed %s", gid)
-        status = "failed" if isinstance(exc, (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter)) else "review"
-        queue.finish(gid, status, type(exc).__name__)
-        note = f"⚠️ Отправка №{rows[0]['id']} требует проверки. Открой /queue."
+        rejected = isinstance(exc, (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter))
+        status = "failed" if request is None or rejected else "review"
+        mode = unknown_mode()
+        queue.finish(gid, status, type(exc).__name__, mode)
+        if status == "review" and mode == "tail":
+            note = "⚠️ Результат неизвестен. Группа перенесена в конец очереди."
+        elif status == "review" and mode == "discard":
+            note = "⚠️ Результат неизвестен. Группа отброшена без повтора."
+        else:
+            note = f"⚠️ Отправка №{rows[0]['id']} требует проверки. Открой /queue."
     else:
         queue.finish(gid, "sent")
         note = f"✅ Опубликовано файлов: {len(rows)}"
@@ -338,8 +346,34 @@ PROMPTS = {
 }
 
 
+UNKNOWN_MODES = {
+    "tail": "В конец очереди",
+    "review": "Ручная проверка",
+    "discard": "Отбрасывать",
+}
+
+
+def unknown_mode():
+    value = load_settings().get("unknown_policy")
+    return value if isinstance(value, str) and value in UNKNOWN_MODES else "tail"
+
+
 def settings_view(page="home"):
     back = [button("‹ Назад", "home")]
+    if page == "unknown":
+        current = unknown_mode()
+        rows = [[button(("✓ " if key == current else "") + label, "unknown:" + key)]
+                for key, label in UNKNOWN_MODES.items()]
+        text = (
+            "<b>Неизвестный результат отправки</b>\n"
+            "После обрыва связи или перезапуска бот может не знать, появился ли пост в канале.\n\n"
+            "<b>В конец очереди</b> (по умолчанию) — повторить после остальных групп. Возможен дубль.\n\n"
+            "<b>Ручная проверка</b> — оставить группу в /queue до решения администратора.\n\n"
+            "<b>Отбрасывать</b> — убрать группу без повтора. Если пост не дошёл, он будет потерян.\n\n"
+            "Выбор сразу применяется и к группам на проверке, включая импортированные. "
+            "Явные отказы Telegram останутся в ошибках."
+        )
+        return text, keyboard(*rows, back)
     if page in OPTIONS:
         title, values, width, read = OPTIONS[page]
         current = read()
@@ -372,6 +406,7 @@ def settings_view(page="home"):
         [button(f"⏱ Задержка · {get_send_delay():g} с", "delay")],
         [button(f"🔁 Частота подписи · 1 из {get_every()}", "every")],
         [button(f"✍️ Подпись · {state}", "caption")],
+        [button(f"❓ Неизвестный результат · {UNKNOWN_MODES[unknown_mode()]}", "unknown")],
         [queue_button("📬 Очередь", "show")],
         [button("Закрыть", "close")],
     )
@@ -409,7 +444,17 @@ async def settings_click(q: CallbackQuery):
         await q.message.answer(PROMPTS[arg], reply_markup=ForceReply(force_reply=True))
         return
     notice = None
-    if page == "delete":
+    if page == "unknown" and arg:
+        if arg not in UNKNOWN_MODES:
+            await q.answer("Недопустимое значение")
+            return
+        save_option("unknown_policy", arg)
+        if queue is not None:
+            queue.resolve_unknown(arg)
+            changed.set()
+        notice = UNKNOWN_MODES[arg]
+        page = "home"
+    elif page == "delete":
         save_option("caption", "")
         page = "home"
         notice = "Подпись удалена"
@@ -729,6 +774,7 @@ async def status(m: Message):
     await m.answer(
         f"Картинок в группе: {get_group_size()}\n"
         f"Канал: {CHANNEL_ID}\n"
+        f"Неизвестный результат: {UNKNOWN_MODES[unknown_mode()]}\n"
         f"Задержка перед отправкой: {get_send_delay():g} сек.\n"
         f"Подпись добавляется к каждому {every}-му посту.\n"
         f"Опубликовано постов (счётчик): {counter}\n"
@@ -828,8 +874,11 @@ async def queue_click(q: CallbackQuery):
             await m.edit_text("Импорт отменён.")
             return
         groups = preview[2]
+        if preview[3] != unknown_mode() and any(g["status"] == "review" for g in groups):
+            await m.edit_text("Настройка неизвестных отправок изменилась. Загрузи снимок заново.")
+            return
         total = sum(len(g["items"]) for g in groups)
-        added = queue.restore(groups)
+        added = queue.restore(groups, preview[3])
         changed.set()
         await m.edit_text(f"Добавлено файлов: {added}. Пропущено повторов: {total-added}.")
     elif action in ("pause", "resume"):
@@ -875,11 +924,14 @@ async def queue_file(m: Message):
         return
     token = uuid4().hex
     uid = m.from_user.id
-    previews[uid] = token, time.monotonic() + 300, groups
+    mode = unknown_mode()
+    previews[uid] = token, time.monotonic() + 300, groups, mode
     asyncio.get_running_loop().call_later(300, expire_preview, uid, token)
     total = sum(len(g["items"]) for g in groups)
-    held = sum(g["status"] != "pending" for g in groups)
-    await m.answer(f"Групп: {len(groups)}, файлов: {total}. Требуют проверки: {held}.\n"
+    held = sum(g["status"] == "failed" for g in groups)
+    uncertain = sum(g["status"] == "review" for g in groups)
+    await m.answer(f"Групп: {len(groups)}, файлов: {total}. Ошибок: {held}.\n"
+                   f"Неизвестный результат: {uncertain}. Режим «{UNKNOWN_MODES[mode]}».\n"
                    "Добавить в конец без повторов? Если очередь работает, отправка начнётся автоматически.",
                    reply_markup=keyboard([queue_button("Добавить", "apply:" + token),
                                           queue_button("Отмена", "cancel:" + token)]))
@@ -1584,7 +1636,7 @@ async def main():
     )
 
     global queue, changed
-    queue = Queue("queue.sqlite3", bot.id, CHANNEL_ID)
+    queue = Queue("queue.sqlite3", bot.id, CHANNEL_ID, unknown_mode())
     changed = asyncio.Event()
     task = asyncio.create_task(worker())
     try:

@@ -12,7 +12,7 @@ KINDS = {"photo", "video", "animation", "document", "copy"}
 
 
 class Queue:
-    def __init__(self, path, bot_id, channel):
+    def __init__(self, path, bot_id, channel, unknown="tail"):
         self.owner = [bot_id, str(channel)]
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
@@ -37,6 +37,30 @@ class Queue:
                 raise ValueError("Очередь принадлежит другому боту или каналу")
             self.db.execute("UPDATE queue SET status='review' WHERE status='sending'")
 
+            self._resolve_unknown(unknown)
+
+    def _resolve_unknown(self, mode):
+        """Called inside the transaction that records the uncertain outcome."""
+        if mode == "review":
+            return
+        if mode == "discard":
+            # Keep the source key so importing an old snapshot cannot revive the file.
+            self.db.execute("UPDATE queue SET status='discarded',content=NULL,batch=NULL,ready=0 "
+                            "WHERE status='review'")
+            return
+        if mode != "tail":
+            raise ValueError("Unknown queue policy")
+        # id defines FIFO order. Keep group_id and source keys stable.
+        ids = self.db.execute("SELECT id FROM queue WHERE status='review' ORDER BY id").fetchall()
+        if ids:
+            last = self.one("SELECT max(id) FROM queue")[0]
+            self.db.executemany("UPDATE queue SET id=?,status='pending',batch=NULL,ready=0 WHERE id=?",
+                                ((last + i, row[0]) for i, row in enumerate(ids, 1)))
+
+    def resolve_unknown(self, mode):
+        with self.db:
+            self._resolve_unknown(mode)
+
     def one(self, sql, args=()):
         return self.db.execute(sql, args).fetchone()
 
@@ -50,7 +74,7 @@ class Queue:
 
     def counts(self):
         return dict(self.db.execute(
-            "SELECT status,count(DISTINCT group_id) FROM queue WHERE status!='sent' GROUP BY status"))
+            "SELECT status,count(DISTINCT group_id) FROM queue WHERE status NOT IN ('sent','discarded') GROUP BY status"))
 
     def seal(self):
         with self.db:
@@ -103,11 +127,13 @@ class Queue:
             self.db.execute("UPDATE queue SET status='sending',batch=NULL WHERE group_id=?", (group,))
             return rows[:limit]
 
-    def finish(self, group, status, error=None):
+    def finish(self, group, status, error=None, unknown="tail"):
         with self.db:
             self.db.execute("UPDATE queue SET status=?,error=?,ready=0,batch=NULL,"
                             "content=CASE WHEN ?='sent' THEN NULL ELSE content END WHERE group_id=?",
                             (status, error, status, group))
+            if status == "review":
+                self._resolve_unknown(unknown)
 
     def issue(self):
         return self.one("SELECT id,group_id,status,message_id,error,created_at,user_id FROM queue "
@@ -116,7 +142,7 @@ class Queue:
     def export(self):
         groups = {}
         size = 0
-        for row in self.db.execute(f"SELECT group_id,status,capacity,{FIELDS} FROM queue WHERE status!='sent' ORDER BY id"):
+        for row in self.db.execute(f"SELECT group_id,status,capacity,{FIELDS} FROM queue WHERE status NOT IN ('sent','discarded') ORDER BY id"):
             status = 'review' if row['status'] == 'sending' else row['status']
             group = groups.setdefault(row["group_id"], dict(status=status, limit=row["capacity"], items=[]))
             item = {k: row[k] for k in FIELDS.split(",")}
@@ -168,7 +194,7 @@ class Queue:
                     raise ValueError
         return obj["groups"]
 
-    def restore(self, groups):
+    def restore(self, groups, unknown="tail"):
         added = 0
         with self.db:
             for group in groups:
@@ -179,4 +205,5 @@ class Queue:
                         f"INSERT INTO queue(group_id,status,capacity,{FIELDS}) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(chat_id,message_id,part) DO NOTHING",
                         (gid, group["status"], group["limit"], *values)).rowcount
+            self._resolve_unknown(unknown)
         return added
