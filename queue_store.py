@@ -8,7 +8,8 @@ from uuid import uuid4
 
 MAX_BACKUP = 19 * 1024 * 1024
 FIELDS = "chat_id,user_id,message_id,part,media_type,file_id,content,created_at"
-KINDS = {"photo", "video", "animation", "document", "copy"}
+KINDS = {"photo", "video", "animation", "document", "video_document", "copy"}
+IMAGE_FILTER = "media_type IN ('photo','document')"
 
 
 class Queue:
@@ -86,9 +87,9 @@ class Queue:
         with self.db:
             if self.run():
                 return "Выгрузка уже идёт. Проверь /queue или нажми «Пауза» для отмены."
-            last = self.one("SELECT max(id) FROM queue WHERE status IN ('pending','sending')")[0]
+            last = self.one(f"SELECT max(id) FROM queue WHERE status='pending' AND {IMAGE_FILTER}")[0]
             if last is None:
-                return "В очереди нет постов для отправки."
+                return "В очереди нет картинок для отправки."
             self.db.execute("INSERT INTO publication_run VALUES(1,?,?,?)", (count, last, size))
             self.db.execute("UPDATE config SET paused=0")
             # New photos must not join groups selected for this run.
@@ -98,7 +99,7 @@ class Queue:
     def _check_run(self):
         run = self.run()
         if run and (run["remaining"] <= 0 or not self.one(
-                "SELECT 1 FROM queue WHERE id<=? AND status IN ('pending','sending') LIMIT 1",
+                f"SELECT 1 FROM queue WHERE id<=? AND status IN ('pending','sending') AND {IMAGE_FILTER} LIMIT 1",
                 (run["cutoff"],))):
             self.db.execute("DELETE FROM publication_run")
             self.db.execute("UPDATE config SET paused=1")
@@ -147,35 +148,43 @@ class Queue:
                     self.db.execute("UPDATE queue SET batch=NULL,ready=0 WHERE group_id=?", (group,))
 
     def head(self):
+        run = self.run()
+        if run:
+            return self.one(f"SELECT group_id,ready FROM queue WHERE status='pending' AND {IMAGE_FILTER} "
+                            "AND id<=? ORDER BY id LIMIT 1", (run["cutoff"],))
         return self.one("SELECT group_id,ready FROM queue WHERE status='pending' ORDER BY id LIMIT 1")
+
+    def _claim_images(self, group, run):
+        limit = min(run["size"], run["remaining"])
+        items = self.db.execute(
+            f"SELECT id,group_id,chat_id,user_id,media_type,ready FROM queue WHERE status='pending' "
+            f"AND {IMAGE_FILTER} AND id<=? ORDER BY id LIMIT ?", (run["cutoff"], limit)).fetchall()
+        if not items or items[0]["group_id"] != group:
+            return []
+        first = items[0]
+        ids = []
+        for item in items:
+            if (item["chat_id"] != first["chat_id"] or item["user_id"] != first["user_id"]
+                    or item["media_type"] != first["media_type"] or item["ready"] > time.time()):
+                break
+            ids.append(item["id"])
+        # Give only the selected images a new group. The source album may
+        # still contain unselected photos or videos, which must stay pending.
+        gid = uuid4().hex
+        self.db.executemany("UPDATE queue SET group_id=?,status='sending',batch=NULL,capacity=? WHERE id=?",
+                            ((gid, run["size"], i) for i in ids))
+        return list(self.db.execute("SELECT * FROM queue WHERE group_id=? ORDER BY id", (gid,)))
 
     def claim(self, group):
         with self.db:
+            run = self.run()
+            if run:
+                return self._claim_images(group, run)
             rows = list(self.db.execute("SELECT * FROM queue WHERE group_id=? AND status='pending' ORDER BY id", (group,)))
             if not rows:
                 return []
-            run = self.run()
-            first = rows[0]
             photos = all(r["media_type"] == "photo" for r in rows)
-            limit = first["capacity"] if photos else 10
-            if run and (photos or all(r["media_type"] == "document" for r in rows)):
-                limit = run["size"]
-                # Documents with capacity 1 can be videos. Keep those separate.
-                if (photos or first["capacity"] > 1) and len(rows) < limit:
-                    candidates = self.db.execute(
-                        "SELECT id,group_id,chat_id,user_id,media_type,ready,capacity FROM queue "
-                        "WHERE status='pending' AND id>? AND id<=? ORDER BY id LIMIT ?",
-                        (rows[-1]["id"], run["cutoff"], limit - len(rows))).fetchall()
-                    for item in candidates:
-                        if (item["chat_id"] != first["chat_id"] or item["user_id"] != first["user_id"]
-                                or item["media_type"] != first["media_type"] or item["ready"] > time.time()
-                                or (not photos and item["capacity"] == 1)
-                                or self.one("SELECT 1 FROM queue WHERE group_id=? AND media_type!=?",
-                                            (item["group_id"], first["media_type"]))):
-                            break
-                        self.db.execute("UPDATE queue SET group_id=? WHERE id=?", (group, item["id"]))
-                        rows.append(self.one("SELECT * FROM queue WHERE id=?", (item["id"],)))
-                self.db.execute("UPDATE queue SET capacity=? WHERE group_id=?", (limit, group))
+            limit = rows[0]["capacity"] if photos else 10
             if len(rows) > limit:
                 self.db.execute("UPDATE queue SET group_id=?,batch=NULL,ready=0 WHERE group_id=? AND id>?",
                                 (uuid4().hex, group, rows[limit-1]["id"]))
@@ -184,9 +193,10 @@ class Queue:
 
     def finish(self, group, status, error=None, unknown="tail"):
         with self.db:
-            if status == "sent" and self.one(
-                    "SELECT 1 FROM queue WHERE group_id=? AND status='sending'", (group,)):
-                self.db.execute("UPDATE publication_run SET remaining=remaining-1")
+            if status == "sent":
+                self.db.execute(
+                    "UPDATE publication_run SET remaining=remaining-(SELECT count(*) FROM queue "
+                    f"WHERE group_id=? AND status='sending' AND {IMAGE_FILTER})", (group,))
             self.db.execute("UPDATE queue SET status=?,error=?,ready=0,batch=NULL,"
                             "content=CASE WHEN ?='sent' THEN NULL ELSE content END WHERE group_id=?",
                             (status, error, status, group))

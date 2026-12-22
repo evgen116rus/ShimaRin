@@ -104,7 +104,7 @@ def enqueue(m, items, *, limit=1, album=None, prefix="", auto=False):
 def build_request(rows, caption):
     media = []
     for i, row in enumerate(rows):
-        kind = row["media_type"]
+        kind = "document" if row["media_type"] == "video_document" else row["media_type"]
         fid = row["file_id"]
         if kind == "copy":
             chat, message = fid.split(":")
@@ -516,7 +516,7 @@ async def start(m: Message):
         "/delay N — задержка перед отправкой в секундах\n"
         "/nocaption — отключить подпись\n"
         "/status — текущие настройки\n"
-        "/publish N — опубликовать до N постов и поставить на паузу\n"
+        "/publish N — опубликовать до N картинок и поставить на паузу\n"
         "/queue — состояние очереди отправки\n"
         "/test — проверка доступа к каналу",
         reply_markup=keyboard([button("⚙️ Настройки", "home")]),
@@ -817,9 +817,9 @@ def queue_view():
             [queue_button("📤 Экспорт", "export"), queue_button("📥 Импорт", "import")]]
     run = queue.run()
     if run:
-        text += f"\nОсталось выгрузить до {run['remaining']} постов. Пауза отменит выгрузку."
+        text += f"\nОсталось выгрузить до {run['remaining']} картинок. Пауза отменит выгрузку."
     else:
-        text += "\n/publish N — выгрузить до N постов и остановиться."
+        text += "\n/publish N — выгрузить до N картинок и остановиться."
     issue = queue.issue()
     if issue:
         gid = issue["group_id"]
@@ -842,7 +842,7 @@ async def cmd_publish(m: Message, command: CommandObject):
         return
     raw = (command.args or "").strip()
     if not re.fullmatch(r"[0-9]{1,18}", raw) or int(raw) < 1:
-        await m.answer("Укажи число постов, например /publish 3. Альбом считается одним постом.")
+        await m.answer("Укажи число картинок. Например, /publish 33 при /group 10 даст 10 + 10 + 10 + 3.")
         return
     count = int(raw)
     size = get_group_size()
@@ -851,8 +851,8 @@ async def cmd_publish(m: Message, command: CommandObject):
         await m.answer(error)
         return
     changed.set()
-    await m.answer(f"Выгружаю до {count} постов без /delay. Размер группы фото — {size}. "
-                   "Текущая отправка входит в лимит. Затем очередь встанет на паузу.")
+    await m.answer(f"Выгружаю до {count} картинок без /delay. Размер группы фото — {size}. "
+                   "Картинки из текущей отправки входят в лимит. Затем очередь встанет на паузу.")
 
 
 @dp.message(Command("queue"))
@@ -1011,6 +1011,8 @@ async def on_media(m: Message):
     else:
         kind, file = "document", m.document
     auto = kind == "photo" or (kind == "document" and file.mime_type.startswith("image/"))
+    if kind == "document" and not auto:
+        kind = "video_document"
     album = m.media_group_id if kind in ("photo", "video") else None
     try:
         enqueue(m, [(kind, file.file_id)], limit=get_group_size() if auto or album else 1,
@@ -1649,7 +1651,7 @@ async def main():
         ),
         BotCommand(
             command="publish",
-            description="Опубликовать N постов и остановиться",
+            description="Опубликовать N картинок и остановиться",
         ),
         BotCommand(
             command="queue",

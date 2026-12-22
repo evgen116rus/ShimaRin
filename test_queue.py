@@ -217,7 +217,7 @@ os._exit(23)
         app.save_settings({"group_size": 3, "send_delay": 3600})
         for i in range(1, 9):
             app.queue.add(2, 2, i, [("photo", str(i))], 1, 0)
-        await self.publish("2")
+        await self.publish("6")
         self.send.reset_mock()
         await asyncio.wait_for(app.drain(), 2)
         posts = [c.args[1] for c in self.send.await_args_list[::2]]
@@ -230,10 +230,10 @@ os._exit(23)
     async def test_publish_smaller_groups_and_restart(self):
         app.save_settings({"group_size": 2})
         app.queue.add(2, 2, 1, [("photo", str(i)) for i in range(5)], 10, 0)
-        await self.publish("2")
+        await self.publish("4")
         await app.deliver(app.queue.claim(app.queue.head()[0]))
         self.open()
-        self.assertEqual(app.queue.run()["remaining"], 1)
+        self.assertEqual(app.queue.run()["remaining"], 2)
         self.send.reset_mock()
         await app.drain()
         self.assertEqual([m.media for m in self.send.await_args_list[0].args[1].media], ["2", "3"])
@@ -296,3 +296,32 @@ os._exit(23)
         self.assertTrue(app.queue.paused)
         self.assertEqual(app.queue.counts(), {"pending": 2})
         self.assertEqual([c.args[1].photo for c in self.send.await_args_list[::2]], ["1", "2"])
+
+    async def test_publish_33_of_40(self):
+        app.queue.pause(True)
+        for i in range(1, 41):
+            app.queue.add(2, 2, i, [("photo", str(i))], 10, 0, auto=True)
+        await self.publish("33")
+        self.send.reset_mock()
+        await app.drain()
+        posts = [c.args[1] for c in self.send.await_args_list[::2]]
+        self.assertEqual([len(p.media) for p in posts], [10, 10, 10, 3])
+        self.assertEqual([m.media for p in posts for m in p.media], list(map(str, range(1, 34))))
+        self.assertTrue(app.queue.paused)
+        self.open()
+        self.assertTrue(app.queue.paused)
+        remaining = json.loads(app.queue.export())["groups"]
+        self.assertEqual([i["file_id"] for g in remaining for i in g["items"]], list(map(str, range(34, 41))))
+        self.assertEqual(app.load_settings()["counter"], 4)
+
+    async def test_publish_images_only(self):
+        app.queue.add(2, 2, 1, [("video", "v"), ("photo", "p")], 10, 0)
+        app.queue.add(2, 2, 2, [("video_document", "movie")], 1, 0)
+        app.queue.add(2, 2, 3, [("document", "d1"), ("document", "d2")], 10, 0)
+        await self.publish("2")
+        self.send.reset_mock()
+        await app.drain()
+        a, b = [c.args[1] for c in self.send.await_args_list[::2]]
+        self.assertEqual((a.photo, b.document), ("p", "d1"))
+        remaining = app.queue.parse(app.queue.export())
+        self.assertEqual([i["file_id"] for g in remaining for i in g["items"]], ["v", "movie", "d2"])
