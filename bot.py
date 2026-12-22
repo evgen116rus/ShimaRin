@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import time
+from dataclasses import dataclass, field
 
 from urllib.parse import urljoin
 
@@ -14,7 +15,9 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
+from aiogram.methods import SendDocument, SendMediaGroup, SendPhoto
 from aiogram.types import (
+    InputMediaDocument,
     BotCommand,
     BufferedInputFile,
     InputMediaPhoto,
@@ -94,6 +97,48 @@ _pending_sends = 0
 _active_send = False
 
 
+@dataclass
+class ImageBatch:
+    key: tuple
+    limit: int
+    files: list[str] = field(default_factory=list)
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    deadline: float = field(default_factory=lambda: time.monotonic() + ALBUM_WAIT)
+
+    async def finish(self, method):
+        global _open_batch
+        # Пока запрос ждёт своей очереди или /delay, к нему можно добавить фото.
+        if not self.ready.is_set():
+            try:
+                await asyncio.wait_for(self.ready.wait(), self.deadline - time.monotonic())
+            except asyncio.TimeoutError:
+                pass
+        if _open_batch is self:
+            _open_batch = None
+
+        if len(self.files) == 1:
+            return method
+        media_type = InputMediaDocument if self.key[-1] == "document" else InputMediaPhoto
+        return SendMediaGroup(
+            chat_id=method.chat_id,
+            media=[
+                media_type(media=fid, caption=method.caption if i == 0 else None)
+                for i, fid in enumerate(self.files)
+            ],
+        )
+
+
+_open_batch = None
+_image_requests: dict[int, ImageBatch] = {}
+
+
+def close_batch():
+    global _open_batch
+    if _open_batch is not None:
+        _open_batch.ready.set()
+        _open_batch = None
+
+
 def get_queue_status():
     waiting = _pending_sends
     active = _active_send
@@ -124,6 +169,10 @@ async def flood_guard(make_request, bot, method):
         or target_chat != str(CHANNEL_ID)
     ):
         return await make_request(bot, method)
+
+    batch = _image_requests.get(id(method))
+    if batch is None:
+        close_batch()
 
     _pending_sends += 1
 
@@ -158,6 +207,9 @@ async def flood_guard(make_request, bot, method):
 
                     if wait > 0:
                         await asyncio.sleep(wait)
+
+                    if batch is not None and attempt == 0:
+                        method = await batch.finish(method)
 
                     try:
                         result = await make_request(bot, method)
@@ -265,6 +317,11 @@ def get_every() -> int:
         return DEFAULT_EVERY
 
 
+def get_group_size() -> int:
+    size = load_settings().get("group_size", 10)
+    return size if type(size) is int and 1 <= size <= 10 else 10
+
+
 def get_send_delay() -> float:
     """
     Дополнительная задержка перед каждой отправкой в канал.
@@ -344,6 +401,7 @@ async def start(m: Message):
 
         "/caption текст — задать подпись\n"
         "/every N — добавлять подпись к каждому N-му посту\n"
+        "/group N — картинок в группе (1–10)\n"
         "/delay N — задержка перед отправкой в секундах\n"
         "/nocaption — отключить подпись\n"
         "/status — текущие настройки\n"
@@ -619,6 +677,7 @@ async def status(m: Message):
     until = every - (counter % every)
 
     await m.answer(
+        f"Картинок в группе: {get_group_size()}\n"
         f"Канал: {CHANNEL_ID}\n"
         f"Задержка перед отправкой: {get_send_delay():g} сек.\n"
         f"Подпись добавляется к каждому {every}-му посту.\n"
@@ -629,6 +688,21 @@ async def status(m: Message):
             is_disabled=True
         ),
     )
+
+
+@dp.message(Command("group"))
+async def set_group(m: Message, command: CommandObject):
+    if not is_admin(m):
+        return
+    arg = (command.args or "").strip()
+    if arg not in {str(i) for i in range(1, 11)}:
+        await m.answer(f"Сейчас картинок в группе: {get_group_size()}. Задай /group от 1 до 10.")
+        return
+    settings = load_settings()
+    settings["group_size"] = int(arg)
+    save_settings(settings)
+    close_batch()
+    await m.answer(f"Картинок в группе: {arg}")
 
 
 @dp.message(Command("queue"))
@@ -734,27 +808,8 @@ async def send_album(
     if not items:
         return
 
-    caption = next_caption()
-
     try:
-
-        for i in range(0, len(items), 10):
-
-            chunk = items[i:i + 10]
-
-            media = [
-                make_media(
-                    kind,
-                    fid,
-                    caption if (i == 0 and j == 0) else None,
-                )
-                for j, (kind, fid) in enumerate(chunk)
-            ]
-
-            await bot.send_media_group(
-                CHANNEL_ID,
-                media,
-            )
+        await publish_items(items)
 
         await reply_to.answer(
             f"✅ Опубликовано файлов: {len(items)}"
@@ -775,6 +830,37 @@ async def send_album(
 # ФОТО / ВИДЕО / GIF / ФАЙЛЫ
 # ============================================================
 
+async def enqueue_image(m: Message, kind: str, file_id: str):
+    global _open_batch
+    key = (m.chat.id, m.from_user.id if m.from_user else None, kind)
+    batch = _open_batch
+    if batch is not None and batch.key == key:
+        batch.files.append(file_id)
+        if len(batch.files) == batch.limit:
+            close_batch()
+        return
+
+    close_batch()
+    batch = ImageBatch(key, get_group_size(), [file_id])
+    request_type = SendPhoto if kind == "photo" else SendDocument
+    try:
+        method = request_type(chat_id=CHANNEL_ID, caption=next_caption(), **{kind: file_id})
+        if batch.limit > 1:
+            _open_batch = batch
+            _image_requests[id(method)] = batch
+        try:
+            await bot(method)
+        finally:
+            _image_requests.pop(id(method), None)
+            if _open_batch is batch:
+                close_batch()
+    except Exception as e:
+        logging.exception("image batch failed")
+        await m.answer(f"❌ Ошибка отправки ({len(batch.files)}): {html.escape(str(e))}")
+        return
+    await m.answer(f"✅ Опубликовано файлов: {len(batch.files)}")
+
+
 @dp.message(F.photo)
 async def on_photo(m: Message):
 
@@ -793,27 +879,7 @@ async def on_photo(m: Message):
 
         return
 
-    try:
-
-        await bot.send_photo(
-            CHANNEL_ID,
-            file_id,
-            caption=next_caption(),
-        )
-
-        await m.answer(
-            "✅ Опубликовано"
-        )
-
-    except Exception as e:
-
-        logging.exception(
-            "send photo failed"
-        )
-
-        await m.answer(
-            f"❌ Ошибка: {e}"
-        )
+    await enqueue_image(m, "photo", file_id)
 
 
 @dp.message(F.video)
@@ -895,27 +961,7 @@ async def on_image_document(m: Message):
     if not is_admin(m):
         return
 
-    try:
-
-        await bot.send_document(
-            CHANNEL_ID,
-            m.document.file_id,
-            caption=next_caption(),
-        )
-
-        await m.answer(
-            "✅ Опубликовано"
-        )
-
-    except Exception as e:
-
-        logging.exception(
-            "send image document failed"
-        )
-
-        await m.answer(
-            f"❌ Ошибка: {e}"
-        )
+    await enqueue_image(m, "document", m.document.file_id)
 
 
 @dp.message(
@@ -1058,10 +1104,7 @@ def collect_types(
             )
 
 
-async def publish_items(
-    items: list,
-    caption,
-):
+async def publish_items(items: list):
 
     media_items = [
         (k, f)
@@ -1077,15 +1120,16 @@ async def publish_items(
 
     first = True
 
-    for i in range(0, len(media_items), 10):
-
-        chunk = media_items[i:i + 10]
+    size = get_group_size() if all(k == "photo" for k, _ in items) else 10
+    for i in range(0, len(media_items), size):
+        chunk = media_items[i:i + size]
+        caption = next_caption()
 
         if len(chunk) == 1:
 
             kind, fid = chunk[0]
 
-            cap = caption if first else None
+            cap = caption
 
             if kind == "photo":
 
@@ -1109,7 +1153,7 @@ async def publish_items(
                 make_media(
                     kind,
                     fid,
-                    caption if (first and j == 0) else None,
+                    caption if j == 0 else None,
                 )
                 for j, (kind, fid) in enumerate(chunk)
             ]
@@ -1126,7 +1170,7 @@ async def publish_items(
         await bot.send_animation(
             CHANNEL_ID,
             fid,
-            caption=caption if first else None,
+            caption=next_caption() if first else None,
         )
 
         first = False
@@ -1172,10 +1216,7 @@ async def on_rich(m: Message):
 
     try:
 
-        await publish_items(
-            items,
-            next_caption(),
-        )
+        await publish_items(items)
 
         await m.answer(
             f"✅ Опубликовано файлов: {len(items)}"
@@ -1351,7 +1392,6 @@ async def repost_link(
     priv_id,
     username,
     msg_id,
-    caption,
 ):
 
     # Публичный канал: скачиваем файлы и отправляем заново.
@@ -1372,50 +1412,16 @@ async def repost_link(
 
             items = []
 
-        if len(items) == 1:
-
-            await send_single(
-                items[0][0],
-                items[0][1],
-                caption,
-            )
-
-            return
-
-        if len(items) > 1:
-
-            if all(
-                k in ("photo", "video")
-                for k, _ in items
-            ):
-
-                media = [
-                    make_media(
-                        kind,
-                        BufferedInputFile(
-                            data,
-                            f"{i}.{'jpg' if kind == 'photo' else 'mp4'}",
-                        ),
-                        caption if i == 0 else None,
-                    )
-                    for i, (kind, data) in enumerate(items[:10])
-                ]
-
-                await bot.send_media_group(
-                    CHANNEL_ID,
-                    media,
-                )
-
+        if items:
+            if all(k in ("photo", "video") for k, _ in items):
+                await publish_items([
+                    (kind, BufferedInputFile(data, f"{i}.{'jpg' if kind == 'photo' else 'mp4'}"))
+                    for i, (kind, data) in enumerate(items)
+                ])
             else:
-
+                caption = next_caption()
                 for i, (kind, data) in enumerate(items):
-
-                    await send_single(
-                        kind,
-                        data,
-                        caption if i == 0 else None,
-                    )
-
+                    await send_single(kind, data, caption if i == 0 else None)
             return
 
     # Запасной вариант: copy_message.
@@ -1429,7 +1435,7 @@ async def repost_link(
         CHANNEL_ID,
         from_chat,
         int(msg_id),
-        caption=caption or "",
+        caption=next_caption() or "",
     )
 
 
@@ -1453,7 +1459,6 @@ async def on_link(m: Message):
                 priv_id,
                 username,
                 msg_id,
-                next_caption(),
             )
 
             done += 1
@@ -1729,6 +1734,10 @@ async def main():
         BotCommand(
             command="every",
             description="Подпись каждому N-му посту",
+        ),
+        BotCommand(
+            command="group",
+            description="Картинок в группе (1–10)",
         ),
         BotCommand(
             command="delay",
