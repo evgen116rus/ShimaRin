@@ -208,3 +208,91 @@ os._exit(23)
                 rows = app.queue.claim(app.queue.head()[0])
                 self.assertEqual([r["file_id"] for r in rows], ["a", "b"])
             self.assertEqual(app.queue.restore(app.queue.parse(snapshot), mode), 0)
+
+    async def publish(self, arg, uid=2):
+        return await self.feed(message=dict(self.msg(uid=uid), text=f"/publish {arg}"))
+
+    async def test_publish_count(self):
+        app.queue.pause(True)
+        app.save_settings({"group_size": 3, "send_delay": 3600})
+        for i in range(1, 9):
+            app.queue.add(2, 2, i, [("photo", str(i))], 1, 0)
+        await self.publish("2")
+        self.send.reset_mock()
+        await asyncio.wait_for(app.drain(), 2)
+        posts = [c.args[1] for c in self.send.await_args_list[::2]]
+        self.assertEqual([[m.media for m in p.media] for p in posts],
+                         [["1", "2", "3"], ["4", "5", "6"]])
+        self.assertTrue(app.queue.paused)
+        self.assertEqual(app.queue.counts(), {"pending": 2})
+        self.assertIsNone(app.queue.run())
+
+    async def test_publish_smaller_groups_and_restart(self):
+        app.save_settings({"group_size": 2})
+        app.queue.add(2, 2, 1, [("photo", str(i)) for i in range(5)], 10, 0)
+        await self.publish("2")
+        await app.deliver(app.queue.claim(app.queue.head()[0]))
+        self.open()
+        self.assertEqual(app.queue.run()["remaining"], 1)
+        self.send.reset_mock()
+        await app.drain()
+        self.assertEqual([m.media for m in self.send.await_args_list[0].args[1].media], ["2", "3"])
+        self.assertTrue(app.queue.paused)
+        self.assertEqual(app.queue.counts(), {"pending": 1})
+
+    async def test_publish_validation_and_short_queue(self):
+        await self.publish("2")
+        self.assertIsNone(app.queue.run())
+        app.queue.pause(True)
+        app.queue.add(2, 2, 1, [("photo", "a")], 10, 0, auto=True)
+        for arg in ("0", "-1", "abc", "1.5", ""):
+            await self.publish(arg)
+        await self.publish("1", uid=99)
+        self.assertTrue(app.queue.paused)
+        await self.publish("5")
+        await self.publish("9")
+        self.assertEqual(app.queue.run()["remaining"], 5)
+        app.queue.add(2, 2, 2, [("photo", "b")], 10, 0, auto=True)
+        self.send.reset_mock()
+        await app.drain()
+        self.assertTrue(app.queue.paused)
+        self.assertEqual(app.queue.counts(), {"pending": 1})
+        self.assertEqual(self.send.await_args_list[0].args[1].photo, "a")
+
+    async def test_publish_mixed_and_pause(self):
+        app.queue.add(2, 2, 1, [("photo", "a")], 10, 0)
+        app.queue.add(2, 2, 2, [("photo", "b"), ("video", "c")], 10, 0)
+        await self.publish("2")
+        await self.click("pause")
+        self.assertIsNone(app.queue.run())
+        await self.publish("1")
+        self.send.reset_mock()
+        await app.drain()
+        self.assertEqual(self.send.await_args_list[0].args[1].photo, "a")
+        self.assertTrue(app.queue.paused)
+        self.assertEqual(app.queue.counts(), {"pending": 1})
+
+    async def test_publish_interrupts_delay(self):
+        app.save_settings({"send_delay": 3600, "group_size": 1})
+        app.queue.add(2, 2, 1, [("photo", "a")], 1, 0)
+        app.queue.add(2, 2, 2, [("photo", "b")], 1, 0)
+        task = asyncio.create_task(app.drain())
+        await asyncio.sleep(0.01)
+        self.send.assert_not_awaited()
+        await self.publish("1")
+        await asyncio.wait_for(task, 2)
+        self.assertTrue(app.queue.paused)
+        self.assertEqual(app.queue.counts(), {"pending": 1})
+
+    async def test_publish_counts_only_success(self):
+        app.save_option("group_size", 1)
+        for i in range(1, 4):
+            app.queue.add(2, 2, i, [("photo", str(i))], 1, 0)
+        await self.publish("1")
+        self.send.reset_mock()
+        self.send.side_effect = [TimeoutError(), None, [], None]
+        with self.assertLogs(level="ERROR"):
+            await app.drain()
+        self.assertTrue(app.queue.paused)
+        self.assertEqual(app.queue.counts(), {"pending": 2})
+        self.assertEqual([c.args[1].photo for c in self.send.await_args_list[::2]], ["1", "2"])

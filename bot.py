@@ -162,12 +162,13 @@ async def deliver(rows):
 async def drain():
     while not queue.paused and (head := queue.head()):
         gid = head["group_id"]
-        deadline = max(_last_send + POST_GAP, time.monotonic() + get_send_delay())
+        deadline = time.monotonic() + get_send_delay()
         while not queue.paused:
             head = queue.head()
             if not head or head["group_id"] != gid:
                 break
-            remaining = max(deadline - time.monotonic(), head["ready"] - time.time())
+            due = max(_last_send + POST_GAP, 0 if queue.run() else deadline)
+            remaining = max(due - time.monotonic(), head["ready"] - time.time())
             if remaining <= 0:
                 rows = queue.claim(gid)
                 if rows:
@@ -515,6 +516,7 @@ async def start(m: Message):
         "/delay N — задержка перед отправкой в секундах\n"
         "/nocaption — отключить подпись\n"
         "/status — текущие настройки\n"
+        "/publish N — опубликовать до N постов и поставить на паузу\n"
         "/queue — состояние очереди отправки\n"
         "/test — проверка доступа к каналу",
         reply_markup=keyboard([button("⚙️ Настройки", "home")]),
@@ -813,6 +815,11 @@ def queue_view():
     rows = [[queue_button("▶️ Продолжить", "resume") if queue.paused else queue_button("⏸ Пауза", "pause"),
              queue_button("Обновить", "show")],
             [queue_button("📤 Экспорт", "export"), queue_button("📥 Импорт", "import")]]
+    run = queue.run()
+    if run:
+        text += f"\nОсталось выгрузить до {run['remaining']} постов. Пауза отменит выгрузку."
+    else:
+        text += "\n/publish N — выгрузить до N постов и остановиться."
     issue = queue.issue()
     if issue:
         gid = issue["group_id"]
@@ -827,6 +834,25 @@ def queue_view():
 
 def private_admin(user, chat):
     return chat.type == "private" and user is not None and user.id in ADMINS
+
+
+@dp.message(Command("publish"))
+async def cmd_publish(m: Message, command: CommandObject):
+    if not private_admin(m.from_user, m.chat):
+        return
+    raw = (command.args or "").strip()
+    if not re.fullmatch(r"[0-9]{1,18}", raw) or int(raw) < 1:
+        await m.answer("Укажи число постов, например /publish 3. Альбом считается одним постом.")
+        return
+    count = int(raw)
+    size = get_group_size()
+    error = queue.publish(count, size)
+    if error:
+        await m.answer(error)
+        return
+    changed.set()
+    await m.answer(f"Выгружаю до {count} постов без /delay. Размер группы фото — {size}. "
+                   "Текущая отправка входит в лимит. Затем очередь встанет на паузу.")
 
 
 @dp.message(Command("queue"))
@@ -1620,6 +1646,10 @@ async def main():
         BotCommand(
             command="status",
             description="Текущие настройки",
+        ),
+        BotCommand(
+            command="publish",
+            description="Опубликовать N постов и остановиться",
         ),
         BotCommand(
             command="queue",

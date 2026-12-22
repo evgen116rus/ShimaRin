@@ -18,6 +18,10 @@ class Queue:
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS config(owner TEXT PRIMARY KEY, paused INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS publication_run(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                remaining INTEGER NOT NULL, cutoff INTEGER NOT NULL, size INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS queue(
                 id INTEGER PRIMARY KEY, group_id TEXT NOT NULL,
                 chat_id INTEGER, user_id INTEGER, message_id INTEGER, part TEXT,
@@ -38,6 +42,7 @@ class Queue:
             self.db.execute("UPDATE queue SET status='review' WHERE status='sending'")
 
             self._resolve_unknown(unknown)
+            self._check_run()
 
     def _resolve_unknown(self, mode):
         """Called inside the transaction that records the uncertain outcome."""
@@ -70,7 +75,33 @@ class Queue:
 
     def pause(self, value):
         with self.db:
+            if value:
+                self.db.execute("DELETE FROM publication_run")
             self.db.execute("UPDATE config SET paused=?", (value,))
+
+    def run(self):
+        return self.one("SELECT remaining,cutoff,size FROM publication_run")
+
+    def publish(self, count, size):
+        with self.db:
+            if self.run():
+                return "Выгрузка уже идёт. Проверь /queue или нажми «Пауза» для отмены."
+            last = self.one("SELECT max(id) FROM queue WHERE status IN ('pending','sending')")[0]
+            if last is None:
+                return "В очереди нет постов для отправки."
+            self.db.execute("INSERT INTO publication_run VALUES(1,?,?,?)", (count, last, size))
+            self.db.execute("UPDATE config SET paused=0")
+            # New photos must not join groups selected for this run.
+            self.db.execute("UPDATE queue SET batch=NULL,ready=0 WHERE status='pending' AND batch LIKE 'auto:%'")
+        return None
+
+    def _check_run(self):
+        run = self.run()
+        if run and (run["remaining"] <= 0 or not self.one(
+                "SELECT 1 FROM queue WHERE id<=? AND status IN ('pending','sending') LIMIT 1",
+                (run["cutoff"],))):
+            self.db.execute("DELETE FROM publication_run")
+            self.db.execute("UPDATE config SET paused=1")
 
     def counts(self):
         return dict(self.db.execute(
@@ -93,6 +124,9 @@ class Queue:
                 capacity = limit
                 if album:
                     batch = f"album:{chat}:{user}:{album}"
+                    run = self.run()
+                    if run:
+                        batch += f":after:{run['cutoff']}"
                     capacity = 10
                 elif auto and limit > 1:
                     batch = f"auto:{chat}:{user}:{kind}"
@@ -120,7 +154,28 @@ class Queue:
             rows = list(self.db.execute("SELECT * FROM queue WHERE group_id=? AND status='pending' ORDER BY id", (group,)))
             if not rows:
                 return []
-            limit = rows[0]["capacity"] if all(r["media_type"] == "photo" for r in rows) else 10
+            run = self.run()
+            first = rows[0]
+            photos = all(r["media_type"] == "photo" for r in rows)
+            limit = first["capacity"] if photos else 10
+            if run and (photos or all(r["media_type"] == "document" for r in rows)):
+                limit = run["size"]
+                # Documents with capacity 1 can be videos. Keep those separate.
+                if (photos or first["capacity"] > 1) and len(rows) < limit:
+                    candidates = self.db.execute(
+                        "SELECT id,group_id,chat_id,user_id,media_type,ready,capacity FROM queue "
+                        "WHERE status='pending' AND id>? AND id<=? ORDER BY id LIMIT ?",
+                        (rows[-1]["id"], run["cutoff"], limit - len(rows))).fetchall()
+                    for item in candidates:
+                        if (item["chat_id"] != first["chat_id"] or item["user_id"] != first["user_id"]
+                                or item["media_type"] != first["media_type"] or item["ready"] > time.time()
+                                or (not photos and item["capacity"] == 1)
+                                or self.one("SELECT 1 FROM queue WHERE group_id=? AND media_type!=?",
+                                            (item["group_id"], first["media_type"]))):
+                            break
+                        self.db.execute("UPDATE queue SET group_id=? WHERE id=?", (group, item["id"]))
+                        rows.append(self.one("SELECT * FROM queue WHERE id=?", (item["id"],)))
+                self.db.execute("UPDATE queue SET capacity=? WHERE group_id=?", (limit, group))
             if len(rows) > limit:
                 self.db.execute("UPDATE queue SET group_id=?,batch=NULL,ready=0 WHERE group_id=? AND id>?",
                                 (uuid4().hex, group, rows[limit-1]["id"]))
@@ -129,11 +184,15 @@ class Queue:
 
     def finish(self, group, status, error=None, unknown="tail"):
         with self.db:
+            if status == "sent" and self.one(
+                    "SELECT 1 FROM queue WHERE group_id=? AND status='sending'", (group,)):
+                self.db.execute("UPDATE publication_run SET remaining=remaining-1")
             self.db.execute("UPDATE queue SET status=?,error=?,ready=0,batch=NULL,"
                             "content=CASE WHEN ?='sent' THEN NULL ELSE content END WHERE group_id=?",
                             (status, error, status, group))
             if status == "review":
                 self._resolve_unknown(unknown)
+            self._check_run()
 
     def issue(self):
         return self.one("SELECT id,group_id,status,message_id,error,created_at,user_id FROM queue "
