@@ -7,3 +7,4 @@ venv/
 .ruff_cache/
 admins.json
 admins.json.tmp
+ShimaRin*.zip

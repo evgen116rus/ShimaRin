@@ -65,9 +65,10 @@ ADMINS = {
     418379762,
 }
 
-DEFAULT_CAPTION = (
-    '<a href="https://t.me/boost/kavaikiti">поддержи канал бустом</a> https://t.me/boost/kavaikiti'
-)
+BOOST_URL = "https://t.me/boost/kavaikiti"
+BOOST_TEXT = f'<a href="{BOOST_URL}">поддержи канал бустом</a>'
+DEFAULT_CAPTION = BOOST_TEXT
+LEGACY_BOOSTS = (BOOST_TEXT, f"{BOOST_TEXT} {BOOST_URL}")
 
 DEFAULT_EVERY = 10
 
@@ -237,14 +238,19 @@ def load_settings() -> dict:
         ) as f:
             data = json.load(f)
 
-            return data if isinstance(data, dict) else {}
+            if not isinstance(data, dict):
+                data = {}
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        data = {}
 
-    except (
-        FileNotFoundError,
-        json.JSONDecodeError,
-        OSError,
-    ):
-        return {}
+    # Old releases stored the default boost as the entire caption.
+    if data and "boost_every" not in data:
+        legacy = data.get("caption", DEFAULT_CAPTION) in LEGACY_BOOSTS
+        if legacy:
+            data["caption"] = ""
+        data["boost_every"] = data.get("every", DEFAULT_EVERY) if legacy else 0
+        data["boost_counter"] = data.get("counter", 0) if legacy else 0
+    return data
 
 
 def save_settings(data: dict) -> None:
@@ -262,11 +268,17 @@ def write_json(target: Path, data) -> None:
 
 
 def get_caption() -> str:
+    return load_settings().get("caption", "")
 
-    return load_settings().get(
-        "caption",
-        DEFAULT_CAPTION,
-    )
+
+def get_boost_every() -> int:
+    value = load_settings().get("boost_every", DEFAULT_EVERY)
+    return value if type(value) is int and value >= 0 else 0
+
+
+def boost_label():
+    n = get_boost_every()
+    return f"1 из {n}" if n else "выключен"
 
 
 def get_every() -> int:
@@ -319,27 +331,24 @@ def next_caption():
     """
 
     settings = load_settings()
-
-    try:
-        counter = int(settings.get("counter", 0))
-    except (TypeError, ValueError):
-        counter = 0
-
-    counter += 1
-
-    settings["counter"] = counter
-
+    every = get_every()
+    boost_every = get_boost_every()
+    settings["boost_every"] = boost_every
+    for key in ("counter", "boost_counter"):
+        value = settings.get(key, 0)
+        settings[key] = value + 1 if type(value) is int and value >= 0 else 1
     save_settings(settings)
-
-    caption = settings.get(
-        "caption",
-        DEFAULT_CAPTION,
-    )
-
-    if caption and counter % get_every() == 0:
-        return caption
-
-    return None
+    caption = settings.get("caption", "") if settings["counter"] % every == 0 else ""
+    if boost_every and settings["boost_counter"] % boost_every == 0:
+        if not caption:
+            return BOOST_TEXT
+        plain = html.unescape(re.sub(r"<[^>]+>", "", caption))
+        if (
+            BOOST_URL not in caption
+            and len(plain) + 2 + len("поддержи канал бустом") <= CAPTION_LIMIT
+        ):
+            return caption + "\n\n" + BOOST_TEXT
+    return caption or None
 
 
 def admins_path() -> Path:
@@ -384,11 +393,18 @@ def keyboard(*rows):
 
 
 OPTIONS = {
+    "boost": (
+        "Как часто просить поддержать канал бустом?",
+        (0, 1, 3, 5, 10, 15, 20, 30),
+        4,
+        get_boost_every,
+    ),
     "group": ("Картинок в группе", tuple(range(1, 11)), 5, get_group_size),
     "every": ("Подпись каждые N постов", (1, 2, 3, 5, 10, 15, 20, 30), 4, get_every),
     "delay": ("Задержка в секундах", (0, 5, 10, 30, 60, 300, 600, 3600), 4, get_send_delay),
 }
 PROMPTS = {
+    "boost": "Ответь числом N. Призыв появится в каждом N-м посте. 0 отключает его.",
     "caption": "Ответь на это сообщение новым текстом подписи.",
     "every": "Ответь на это сообщение целым числом постов от 1.",
     "delay": "Ответь на это сообщение числом секунд от 0 до 86400.",
@@ -437,6 +453,8 @@ def settings_view(page="home", *, show_admins=False):
         if page in PROMPTS:
             rows.append([button("Своё значение", f"input:{page}")])
         text = f"<b>{title}</b>\nСейчас выбрано {current}."
+        if page == "boost":
+            text += f"\n{BOOST_TEXT}\nВыбери 5 для каждого пятого поста или 0 для отключения. Альбом считается одним постом. При изменении отсчёт начнётся заново. Частота своей подписи не изменится."
         if page == "every":
             text += "\nПри изменении частоты счётчик сбросится."
         if page == "group":
@@ -458,6 +476,7 @@ def settings_view(page="home", *, show_admins=False):
     return "<b>⚙️ Настройки канала</b>\nИзменения общие для всех администраторов.", keyboard(
         [button(f"🖼 Картинок в группе · {get_group_size()}", "group")],
         [button(f"⏱ Задержка · {get_send_delay():g} с", "delay")],
+        [button(f"🚀 Поддержи канал бустом · {boost_label()}", "boost")],
         [button(f"🔁 Частота подписи · 1 из {get_every()}", "every")],
         [button(f"✍️ Подпись · {state}", "caption")],
         [button(f"❓ Неизвестный результат · {UNKNOWN_MODES[unknown_mode()]}", "unknown")],
@@ -469,7 +488,11 @@ def settings_view(page="home", *, show_admins=False):
 
 def save_option(key, value):
     settings = load_settings()
+    if not settings:
+        settings["boost_every"] = DEFAULT_EVERY
     settings[key] = value
+    if key == "boost_every":
+        settings["boost_counter"] = 0
     if key == "every":
         settings["counter"] = 0
     save_settings(settings)
@@ -588,10 +611,22 @@ async def manage_admins(q: CallbackQuery, arg: str):
 
 
 @dp.message(Command("settings"))
-async def open_settings(m: Message):
-    if is_admin(m):
-        text, markup = settings_view(show_admins=can_manage_admins(m.from_user, m.chat))
-        await m.answer(text, reply_markup=markup)
+async def open_settings(m: Message, command: CommandObject | None = None):
+    if not is_admin(m):
+        return
+    args = (command.args or "").split(maxsplit=1) if command else []
+    if args and args[0].lower() != "boost":
+        await m.answer("Открой /settings или /settings boost для настройки призыва к бусту.")
+        return
+    if len(args) == 2:
+        await set_boost(m, args[1])
+        return
+    text, markup = settings_view(
+        "boost" if args else "home", show_admins=can_manage_admins(m.from_user, m.chat)
+    )
+    await m.answer(
+        text, reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True)
+    )
 
 
 @dp.callback_query(F.data.startswith("cfg:"))
@@ -632,7 +667,12 @@ async def settings_click(q: CallbackQuery):
             await q.answer("Недопустимое значение")
             return
         if int(arg) != read():
-            key = {"group": "group_size", "delay": "send_delay", "every": "every"}[page]
+            key = {
+                "group": "group_size",
+                "delay": "send_delay",
+                "every": "every",
+                "boost": "boost_every",
+            }[page]
             save_option(key, int(arg))
             notice = "Сохранено"
         else:
@@ -665,11 +705,50 @@ async def settings_reply(m: Message):
     command = CommandObject(command=key, args=m.text)
     if key == "caption":
         await set_caption(m, command, from_menu=True)
+    elif key == "boost":
+        await set_boost(m, m.text)
     elif key == "delay":
         await set_send_delay(m, command)
     else:
         await set_every(m, command)
     await open_settings(m)
+
+
+@dp.message(Command("help"))
+async def help_command(m: Message):
+    if not is_admin(m):
+        return
+    access = (
+        "В /settings → Администраторы можно назначить или снять дополнительного администратора по ID."
+        if can_manage_admins(m.from_user, m.chat)
+        else "Список администраторов меняют только постоянные администраторы в личном чате."
+    )
+    await m.answer(
+        "<b>ShimaRin · справка</b>\n"
+        "Пришли или перешли фото, видео, GIF, альбом, изображение или видео как файл, пост или ссылку. "
+        "Бот убирает источник и исходный текст. По умолчанию отправка автоматическая.\n\n"
+        "<b>Начало работы</b>\n"
+        "/help — эта справка\n/start — краткая памятка\n/test — проверить канал и права бота\n"
+        "/settings — настройки канала\n/status — текущие значения и счётчики\n\n"
+        "<b>Очередь в личном чате</b>\n"
+        "/queue — пауза, продолжение, экспорт и импорт JSON, разбор ошибок. "
+        "Для переноса поставь очередь на паузу и дождись завершения отправки. "
+        "Импорт добавляет новые записи после подтверждения.\n"
+        "/group 10 — от 1 до 10 картинок в группе. 1 отключает объединение.\n"
+        "/delay 30 — доп. задержка в секундах от 0 до 86400.\n"
+        "/publish 33 — отправить до 33 картинок без доп. задержки и остановиться. "
+        "При группе 10 получится 10 + 10 + 10 + 3. Видео остаются в очереди.\n"
+        "Если результат неизвестен, по умолчанию пост вернётся в конец очереди. "
+        "Возможны дубли. В настройках можно выбрать проверку или отбрасывание.\n\n"
+        "<b>Буст и подпись</b>\n"
+        "/settings boost 5 — призыв «поддержи канал бустом» в каждом пятом посте. /settings boost 0 выключает его.\n"
+        "/caption текст — своя подпись с форматированием или ссылкой [текст](URL).\n"
+        "/every 3 — своя подпись в каждом третьем посте. /nocaption удаляет её.\n"
+        "Расписания независимы. Альбом считается одним постом. При совпадении буст идёт после подписи, если помещается.\n\n"
+        + access,
+        reply_markup=keyboard([button("⚙️ Настройки", "home"), queue_button("📬 Очередь", "open")]),
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    )
 
 
 @dp.message(Command("start"))
@@ -681,6 +760,8 @@ async def start(m: Message):
     await m.answer(
         "Пришли или перешли мне картинки, видео, GIF, "
         "пост из расширенного редактора или ссылку на пост.\n\n"
+        "/help — все команды и примеры\n"
+        "/settings boost N — призыв к бусту каждые N постов, 0 отключает\n"
         "/settings — настройки с кнопками\n"
         "/caption текст — задать подпись\n"
         "/every N — добавлять подпись к каждому N-му посту\n"
@@ -795,6 +876,19 @@ async def set_caption(
     await m.answer(f"Подпись сохранена ✅\nДобавляется к каждому {get_every()}-му посту." + note)
 
 
+async def set_boost(m: Message, value: str):
+    raw = value.strip()
+    if not re.fullmatch(r"[0-9]{1,18}", raw):
+        await m.answer(
+            f"Буст: {boost_label()}. /settings boost 5 — каждый пятый пост, /settings boost 0 — отключить."
+        )
+        return
+    n = int(raw)
+    if n != get_boost_every():
+        save_option("boost_every", n)
+    await m.answer(f"🚀 Буст: {boost_label()}. Частота обычной подписи не изменилась.")
+
+
 @dp.message(Command("every"))
 async def set_every(
     m: Message,
@@ -887,15 +981,24 @@ async def status(m: Message):
         counter = 0
 
     until = every - (counter % every)
+    boost = get_boost_every()
+    position = settings.get("boost_counter", 0)
+    if type(position) is not int:
+        position = 0
+    boost_status = (
+        f"1 из {boost}, до следующего: {boost - position % boost}" if boost else "выключен"
+    )
+    caption_status = f"1 из {every}, до следующей: {until}" if get_caption() else "выключена"
 
     await m.answer(
         f"Картинок в группе: {get_group_size()}\n"
         f"Канал: {CHANNEL_ID}\n"
         f"Неизвестный результат: {UNKNOWN_MODES[unknown_mode()]}\n"
         f"Задержка перед отправкой: {get_send_delay():g} сек.\n"
-        f"Подпись добавляется к каждому {every}-му посту.\n"
+        f"Буст: {boost_status}\n"
+        f"Подпись: {caption_status}\n"
         f"Попыток публикации: {counter}\n"
-        f"Подпись будет у поста через: {until}\n\n"
+        "\n"
         f"Подпись:\n{get_caption() or '- нет -'}",
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
@@ -1653,6 +1756,10 @@ async def main():
             BotCommand(
                 command="start",
                 description="Справка",
+            ),
+            BotCommand(
+                command="help",
+                description="Все команды и примеры",
             ),
             BotCommand(
                 command="settings",

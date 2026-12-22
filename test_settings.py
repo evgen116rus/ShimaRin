@@ -215,3 +215,65 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.admin_ids(), {2, 3, 4})
         await self.click("group:5", uid=3)
         self.assertEqual(app.get_group_size(), 5)
+
+    async def test_boost_schedule(self):
+        app.save_settings({"caption": "abc", "every": 2})
+        self.assertEqual(app.get_boost_every(), 0)
+        await self.feed(message=self.message(2, "/settings boost 3"))
+        self.assertEqual(
+            [app.next_caption() for _ in range(6)],
+            [None, "abc", app.BOOST_TEXT, "abc", None, "abc\n\n" + app.BOOST_TEXT],
+        )
+        await self.click("boost:0")
+        self.assertEqual(app.get_boost_every(), 0)
+        self.assertEqual(app.next_caption(), None)
+        self.assertEqual(app.next_caption(), "abc")
+        await self.click("boost:1", uid=99)
+        self.assertEqual(app.get_boost_every(), 0)
+
+    async def test_legacy_boost_and_menu(self):
+        for caption in app.LEGACY_BOOSTS:
+            app.save_settings({"caption": caption, "every": 4, "counter": 3})
+            self.assertEqual(app.next_caption(), app.BOOST_TEXT)
+            self.assertEqual(app.get_caption(), "")
+        _, prompt = await self.click("input:boost")
+        msg = self.message(2, "2")
+        msg["reply_to_message"] = self.message(self.bot.id, prompt.text)
+        await self.feed(message=msg)
+        self.assertIsNone(app.next_caption())
+        await self.feed(message=self.message(2, "/every 7"))
+        self.assertEqual(app.next_caption(), app.BOOST_TEXT)
+        await self.feed(message=self.message(2, "/settings boost -1"))
+        self.assertEqual(app.get_boost_every(), 2)
+
+    async def test_help_and_limit(self):
+        (help_message,) = await self.feed(message=self.message(2, "/help"))
+        for command in (
+            "start",
+            "help",
+            "settings boost",
+            "queue",
+            "publish",
+            "status",
+            "test",
+            "every",
+            "group",
+            "caption",
+            "nocaption",
+            "settings",
+            "delay",
+        ):
+            self.assertIn("/" + command, help_message.text)
+        self.assertLess(len(help_message.text), 4096)
+        self.assertFalse(await self.feed(message=self.message(99, "/help")))
+        app.save_settings({"caption": "x" * 1024, "every": 1, "boost_every": 1})
+        self.assertEqual(app.next_caption(), "x" * 1024)
+
+    async def test_boost_settings_screen(self):
+        (direct,) = await self.feed(message=self.message(2, "/settings boost"))
+        _, from_menu = await self.click("boost")
+        self.assertEqual(direct.text, from_menu.text)
+        self.assertEqual(direct.reply_markup, from_menu.reply_markup)
+        await self.feed(message=self.message(2, "/settings boost 0"))
+        self.assertEqual(app.get_boost_every(), 0)
+        self.assertIsNone(app.next_caption())

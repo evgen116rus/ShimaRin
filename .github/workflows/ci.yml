@@ -1,0 +1,60 @@
+name: ShimaRin CI and releases
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - run: python -m pip install -r requirements.txt ruff==0.17.8
+      - run: ruff check --isolated --select E4,E7,E9,F,I .
+      - run: ruff format --isolated --line-length 100 --check .
+      - run: python -m unittest discover -v
+      - run: python release.py build
+      - name: Test the distribution
+        run: |
+          python -m zipfile -e ShimaRin.zip "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP/dist/ShimaRin"
+          python -m unittest discover
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: shimarin-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python release.py publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
