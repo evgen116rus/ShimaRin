@@ -407,7 +407,11 @@ def unknown_mode():
     return value if isinstance(value, str) and value in UNKNOWN_MODES else "tail"
 
 
-def settings_view(page="home"):
+def can_manage_admins(user, chat):
+    return chat.type == "private" and user is not None and user.id in ADMINS
+
+
+def settings_view(page="home", *, show_admins=False):
     back = [button("‹ Назад", "home")]
     if page == "unknown":
         current = unknown_mode()
@@ -457,7 +461,7 @@ def settings_view(page="home"):
         [button(f"🔁 Частота подписи · 1 из {get_every()}", "every")],
         [button(f"✍️ Подпись · {state}", "caption")],
         [button(f"❓ Неизвестный результат · {UNKNOWN_MODES[unknown_mode()]}", "unknown")],
-        [button("👥 Администраторы", "admins")],
+        *([[button("👥 Администраторы", "admins")]] if show_admins else []),
         [queue_button("📬 Очередь", "open")],
         [button("Закрыть", "close")],
     )
@@ -489,7 +493,7 @@ def admins_view(extra, page=0):
         f"<b>👥 Администраторы · {len(ADMINS) + len(ids)}</b>\n\n"
         f"🔒 Постоянные (снять нельзя)\n{permanent}\n\n"
         f"Добавлены через меню: {len(ids)}. "
-        "У всех одинаковые права, включая управление доступом."
+        "Только постоянные администраторы могут менять этот список."
     )
     rows = [[button("➕ Добавить по ID", "admins:add")]]
     for uid in ids[start : start + ADMIN_PAGE]:
@@ -508,7 +512,7 @@ def admins_view(extra, page=0):
 def admin_confirm(uid, grant):
     label, action = ("Назначить", "grant") if grant else ("Снять", "revoke")
     text = (
-        f"Дать <code>{uid}</code> доступ к публикациям, очереди, настройкам и управлению администраторами?"
+        f"Дать <code>{uid}</code> доступ к публикациям, очереди и настройкам без права управлять администраторами?"
         if grant
         else f"Снять права администратора у <code>{uid}</code>?"
     )
@@ -524,7 +528,7 @@ def parse_admin_id(raw):
 @dp.message(F.reply_to_message.text == ADMIN_HINT, F.text)
 async def admin_reply(m: Message):
     source = m.reply_to_message.from_user
-    if not private_admin(m.from_user, m.chat) or not source or source.id != bot.id:
+    if not can_manage_admins(m.from_user, m.chat) or not source or source.id != bot.id:
         return
     uid = parse_admin_id(m.text.strip())
     if not uid or uid == bot.id:
@@ -538,8 +542,8 @@ async def admin_reply(m: Message):
 
 
 async def manage_admins(q: CallbackQuery, arg: str):
-    if not private_admin(q.from_user, q.message.chat):
-        await q.answer("Открой настройки в личном чате с ботом.", show_alert=True)
+    if not can_manage_admins(q.from_user, q.message.chat):
+        await q.answer("Только для постоянных администраторов в личном чате.", show_alert=True)
         return
     action, _, raw = arg.partition(":")
     if action == "add":
@@ -578,9 +582,6 @@ async def manage_admins(q: CallbackQuery, arg: str):
         await q.answer("Проверь содержимое и права доступа к admins.json.", show_alert=True)
         return
     await q.answer(notice)
-    if q.from_user.id not in admin_ids():
-        await q.message.edit_text("Твои права администратора отозваны.")
-        return
     page = int(raw) if action == "page" and raw.isdecimal() else 0
     text, markup = admins_view(extra, page)
     await q.message.edit_text(text, reply_markup=markup)
@@ -589,7 +590,7 @@ async def manage_admins(q: CallbackQuery, arg: str):
 @dp.message(Command("settings"))
 async def open_settings(m: Message):
     if is_admin(m):
-        text, markup = settings_view()
+        text, markup = settings_view(show_admins=can_manage_admins(m.from_user, m.chat))
         await m.answer(text, reply_markup=markup)
 
 
@@ -638,7 +639,7 @@ async def settings_click(q: CallbackQuery):
             notice = "Уже выбрано"
         page = "home"
     await q.answer(notice)
-    text, markup = settings_view(page)
+    text, markup = settings_view(page, show_admins=can_manage_admins(q.from_user, q.message.chat))
     await q.message.edit_text(
         text, reply_markup=markup, link_preview_options=LinkPreviewOptions(is_disabled=True)
     )

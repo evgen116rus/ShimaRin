@@ -138,7 +138,7 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             "grant:abc",
             "grant:4503599627370496",
         ):
-            (alert,) = await self.click("admins:" + action, uid=3)
+            (alert,) = await self.click("admins:" + action, uid=2)
             self.assertTrue(alert.show_alert)
         self.assertEqual(app.admin_ids(), {2, 3})
         menu = self.message(self.bot.id, "menu")
@@ -175,8 +175,9 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
     async def test_dynamic_only_and_corrupt_admins(self):
         with patch.object(app, "ADMINS", set()):
             app.write_json(app.admins_path(), [2])
-            await self.click("admins:grant:3")
-            self.assertEqual(app.admin_ids(), {2, 3})
+            (alert,) = await self.click("admins:grant:3")
+            self.assertTrue(alert.show_alert)
+            self.assertEqual(app.admin_ids(), {2})
             app.admins_path().write_text("[true]", encoding="utf8")
             with self.assertLogs(level="ERROR"):
                 self.assertFalse(app.admin_ids())
@@ -185,3 +186,32 @@ class SettingsTests(unittest.IsolatedAsyncioTestCase):
             (alert,) = await self.click("admins:grant:3")
         self.assertTrue(alert.show_alert)
         self.assertEqual(app.admins_path().read_text(encoding="utf8"), "[true]")
+
+    async def test_only_permanent_admins_manage_access(self):
+        app.write_json(app.admins_path(), [3, 4])
+        for uid in (2, 3):
+            (menu,) = await self.feed(message=self.message(uid, "/settings"))
+            _, home = await self.click("home", uid=uid)
+            for view in (menu, home):
+                actions = [
+                    b.callback_data for row in view.reply_markup.inline_keyboard for b in row
+                ]
+                self.assertEqual("cfg:admins" in actions, uid == 2)
+                self.assertIn("q:open", actions)
+        for action in (
+            "admins",
+            "admins:add",
+            "admins:page:1",
+            "admins:grant:5",
+            "admins:remove:4",
+            "admins:revoke:4",
+            "admins:revoke:3",
+        ):
+            (denied,) = await self.click(action, uid=3)
+            self.assertTrue(denied.show_alert)
+        reply = self.message(3, "5")
+        reply["reply_to_message"] = self.message(self.bot.id, app.ADMIN_HINT)
+        self.assertFalse(await self.feed(message=reply))
+        self.assertEqual(app.admin_ids(), {2, 3, 4})
+        await self.click("group:5", uid=3)
+        self.assertEqual(app.get_group_size(), 5)
