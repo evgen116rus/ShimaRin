@@ -121,6 +121,10 @@ def enqueue(m, items, *, limit=1, album=None, prefix="", auto=False):
     changed.set()
 
 
+def gif_bytes(data):
+    return data.startswith((b"GIF87a", b"GIF89a"))
+
+
 def build_request(rows, caption):
     media = []
     for i, row in enumerate(rows):
@@ -135,7 +139,8 @@ def build_request(rows, caption):
                 caption=caption or "",
             )
         if row["content"] is not None:
-            fid = BufferedInputFile(row["content"], f"{i}.jpg" if kind == "photo" else f"{i}.mp4")
+            ext = "gif" if gif_bytes(row["content"]) else ("jpg" if kind == "photo" else "mp4")
+            fid = BufferedInputFile(row["content"], f"{i}.{ext}")
         if len(rows) == 1:
             cls = {
                 "photo": SendPhoto,
@@ -157,6 +162,19 @@ async def deliver(rows):
     limited = queue.run() is not None
     request = None
     try:
+        if rows[0]["media_type"] == "gif_document":
+            # A document file_id cannot be reused as an animation. Keep the
+            # original ID in SQLite and re-upload only when delivery is due.
+            stream = await bot.download(rows[0]["file_id"])
+            if stream is None:
+                raise ValueError("Не удалось загрузить GIF")
+            try:
+                data = stream.read()
+            finally:
+                stream.close()
+            if not gif_bytes(data) and data[4:8] != b"ftyp":
+                raise ValueError("Содержимое файла не соответствует GIF или MP4")
+            rows = [dict(rows[0], media_type="animation", content=data)]
         request = build_request(rows, next_caption())
         for attempt in range(6):
             try:
@@ -608,6 +626,7 @@ async def manage_admins(q: CallbackQuery, arg: str):
             save_settings(settings)
             if action == "revoke":
                 previews.pop(uid, None)
+                clear_previews.pop(uid, None)
     except (OSError, ValueError):
         await q.answer("Проверь содержимое и права доступа к settings.json.", show_alert=True)
         return
@@ -739,6 +758,8 @@ async def help_command(m: Message):
         "/settings — настройки канала\n/status — текущие значения и счётчики\n\n"
         "<b>Очередь в личном чате</b>\n"
         "/queue — пауза, продолжение, экспорт и импорт JSON, разбор ошибок. "
+        "Перезапуск сохраняет очередь. «Очистить очередь» удаляет ожидающие и проблемные "
+        "файлы всех администраторов после подтверждения. "
         "Для переноса поставь очередь на паузу и дождись завершения отправки. "
         "Импорт добавляет новые записи после подтверждения.\n"
         "/group 10 — от 1 до 10 картинок в группе. 1 отключает объединение.\n"
@@ -1046,6 +1067,7 @@ def queue_view():
             queue_button("Обновить", "show"),
         ],
         [queue_button("📤 Экспорт", "export"), queue_button("📥 Импорт", "import")],
+        [queue_button("🗑 Очистить очередь", "clear")],
     ]
     run = queue.run()
     if run:
@@ -1127,6 +1149,53 @@ async def cmd_queue(m: Message):
 
 IMPORT_HINT = "Ответь на это сообщение файлом shima-queue.json до 19 МиБ от этого бота. Используй только доверенную копию."
 previews = {}
+clear_previews = {}
+
+
+def expire_clear(uid, token):
+    if clear_previews.get(uid, (None,))[0] == token:
+        clear_previews.pop(uid)
+
+
+async def clear_queue_prompt(m, uid, action, token):
+    if action == "clear":
+        candidates = queue.clear_candidates()
+        if not candidates:
+            await m.answer("Нет файлов для очистки. Текущую отправку отменить нельзя.")
+            return
+        token = uuid4().hex
+        clear_previews[uid] = token, time.monotonic() + 120, candidates
+        asyncio.get_running_loop().call_later(120, expire_clear, uid, token)
+        await m.edit_text(
+            f"🗑 <b>Очистить общую очередь?</b>\n\n"
+            f"Файлов к удалению: <b>{len(candidates)}</b> от всех администраторов, "
+            "включая ошибки и отправки на проверке.\n\n"
+            "До подтверждения очередь работает как обычно. Текущая отправка, посты в канале "
+            "и новые поступления сохранятся. После удаления очередь встанет на паузу.\n\n"
+            "Если нужна копия, нажми «Отмена» и выбери «Экспорт». Подтверждение действует 2 минуты.",
+            reply_markup=keyboard(
+                [
+                    queue_button("Удалить из очереди", "clear_yes:" + token),
+                    queue_button("Отмена", "clear_no:" + token),
+                ]
+            ),
+        )
+        return
+    preview = clear_previews.get(uid)
+    if not preview or token != preview[0] or time.monotonic() >= preview[1]:
+        await m.answer("Подтверждение недействительно. Открой /queue заново.")
+        return
+    del clear_previews[uid]
+    note = "Очистка отменена."
+    if action == "clear_yes":
+        removed = queue.clear_confirmed(preview[2])
+        if removed:
+            changed.set()
+            note = f"Удалено файлов из общей очереди: {removed}."
+        else:
+            note = "Выбранных файлов уже нет в очереди."
+    text, markup = queue_view()
+    await m.edit_text(f"{note}\n\n{text}", reply_markup=markup)
 
 
 @dp.callback_query(F.data.startswith("q:"))
@@ -1137,6 +1206,10 @@ async def queue_click(q: CallbackQuery):
         return
     action, _, arg = q.data[2:].partition(":")
     await q.answer()
+    if action in ("clear", "clear_yes", "clear_no"):
+        if private_admin(q.from_user, m.chat):
+            await clear_queue_prompt(m, q.from_user.id, action, arg)
+        return
     if action == "publish":
         await m.answer(PUBLISH_HINT, reply_markup=ForceReply(force_reply=True))
         return
@@ -1260,22 +1333,26 @@ async def test(m: Message):
 @dp.message(F.photo)
 @dp.message(F.video)
 @dp.message(F.animation)
+@dp.message(F.document.file_name.lower().endswith(".gif"))
 @dp.message(F.document.mime_type.startswith("image/"))
 @dp.message(F.document.mime_type.startswith("video/"))
 async def on_media(m: Message):
     if not is_admin(m):
         return
-    if m.photo:
+    if m.animation:
+        kind, file = "animation", m.animation
+    elif m.photo:
         kind, file = "photo", m.photo[-1]
     elif m.video:
         kind, file = "video", m.video
-    elif m.animation:
-        kind, file = "animation", m.animation
     else:
-        kind, file = "document", m.document
-    auto = kind == "photo" or (kind == "document" and file.mime_type.startswith("image/"))
-    if kind == "document" and not auto:
-        kind = "video_document"
+        file = m.document
+        mime = (file.mime_type or "").partition(";")[0].strip().lower()
+        if mime == "image/gif" or (file.file_name or "").lower().endswith(".gif"):
+            kind = "gif_document"
+        else:
+            kind = "document" if mime.startswith("image/") else "video_document"
+    auto = kind in ("photo", "document")
     album = m.media_group_id if kind in ("photo", "video") else None
     try:
         enqueue(
@@ -1499,7 +1576,7 @@ async def fetch_media(
             if len(data) > MAX_UPLOAD:
                 raise ValueError("Файл больше 50 МБ")
 
-            result.append((kind, data))
+            result.append(("animation" if gif_bytes(data) else kind, data))
 
     return result
 
@@ -1610,7 +1687,7 @@ async def download(
     if len(data) > MAX_UPLOAD:
         raise ValueError("Файл больше 50 МБ")
 
-    if ctype.startswith("image/gif"):
+    if ctype.startswith("image/gif") or gif_bytes(data):
         return "animation", data
 
     if ctype.startswith("image/"):

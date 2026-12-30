@@ -9,7 +9,7 @@ from uuid import uuid4
 
 MAX_BACKUP = 19 * 1024 * 1024
 FIELDS = "chat_id,user_id,message_id,part,media_type,file_id,content,created_at"
-KINDS = {"photo", "video", "animation", "document", "video_document", "copy"}
+KINDS = {"photo", "video", "animation", "gif_document", "document", "video_document", "copy"}
 IMAGE_FILTER = "media_type IN ('photo','document')"
 
 
@@ -128,6 +128,27 @@ class Queue:
                 "SELECT status,count(DISTINCT group_id) FROM queue WHERE status NOT IN ('sent','discarded') GROUP BY status"
             )
         )
+
+    def clear_candidates(self):
+        # Include the group key because SQLite may reuse deleted integer IDs.
+        return [
+            tuple(row)
+            for row in self.db.execute(
+                "SELECT id,group_id FROM queue WHERE status IN ('pending','failed','review')"
+            )
+        ]
+
+    def clear_confirmed(self, candidates):
+        with self.db:
+            removed = self.db.executemany(
+                "DELETE FROM queue WHERE id=? AND group_id=? "
+                "AND status IN ('pending','failed','review')",
+                candidates,
+            ).rowcount
+            if removed:
+                self.db.execute("DELETE FROM publication_run")
+                self.db.execute("UPDATE config SET paused=1")
+        return removed
 
     def seal(self):
         with self.db:

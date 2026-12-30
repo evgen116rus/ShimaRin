@@ -150,3 +150,93 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
             await app.drain()
         self.assertEqual(app.queue.counts(), {"failed": 1})
         self.assertEqual([x.photo for x in self.methods()], ["a", "b"])
+
+    async def feed_media(self, n, **media):
+        from aiogram.types import Update
+
+        message = {
+            "message_id": n,
+            "date": 1,
+            "chat": {"id": 2, "type": "private"},
+            "from": {"id": 2, "is_bot": False, "first_name": "Admin"},
+            "forward_origin": {"type": "hidden_user", "date": 1, "sender_user_name": "Source"},
+            **media,
+        }
+        await app.dp.feed_update(
+            self.bot, Update.model_validate({"update_id": n, "message": message})
+        )
+
+    async def test_forwarded_animation_with_document(self):
+        animation = {
+            "file_id": "gif",
+            "file_unique_id": "u",
+            "width": 10,
+            "height": 10,
+            "duration": 1,
+            "file_name": "clip.gif",
+            "mime_type": "image/gif",
+        }
+        doc = {
+            "file_id": "doc",
+            "file_unique_id": "d",
+            "file_name": "clip.gif",
+            "mime_type": "image/gif",
+        }
+        await self.feed_media(1, animation=animation, document=doc)
+        await app.drain()
+        requests = [r for r in self.methods() if r.__api_method__ != "sendMessage"]
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].__api_method__, "sendAnimation")
+        self.assertEqual(requests[0].animation, "gif")
+
+    async def test_gif_documents_are_sent_individually(self):
+        import io
+
+        for n, mime in enumerate(("image/gif", "application/octet-stream"), 1):
+            doc = {
+                "file_id": f"gif{n}",
+                "file_unique_id": f"u{n}",
+                "file_name": f"clip{n}.GIF",
+                "mime_type": mime,
+            }
+            await self.feed_media(n, document=doc)
+        with patch.object(
+            Bot, "download", side_effect=lambda *a, **k: io.BytesIO(b"GIF89a123")
+        ) as download:
+            await app.drain()
+        requests = [r for r in self.methods() if r.__api_method__ != "sendMessage"]
+        self.assertEqual([r.__api_method__ for r in requests], ["sendAnimation", "sendAnimation"])
+        self.assertEqual([r.animation.data for r in requests], [b"GIF89a123"] * 2)
+        self.assertEqual(download.await_count, 2)
+
+    async def test_static_documents_remain_grouped(self):
+        for n in (1, 2):
+            doc = {
+                "file_id": f"png{n}",
+                "file_unique_id": f"u{n}",
+                "file_name": f"image{n}.png",
+                "mime_type": "image/png",
+            }
+            await self.feed_media(n, document=doc)
+        await app.drain()
+        requests = [r for r in self.methods() if r.__api_method__ != "sendMessage"]
+        self.assertEqual(len(requests), 1)
+        self.assertEqual([m.media for m in requests[0].media], ["png1", "png2"])
+        self.assertTrue(all(isinstance(m, app.InputMediaDocument) for m in requests[0].media))
+
+    async def test_gif_document_download_failure_never_sends_document(self):
+        doc = {
+            "file_id": "gif",
+            "file_unique_id": "u",
+            "file_name": "clip.gif",
+            "mime_type": "image/gif",
+        }
+        await self.feed_media(1, document=doc)
+        app.save_option("unknown_policy", "review")
+        with (
+            patch.object(Bot, "download", side_effect=RuntimeError("download failed")),
+            self.assertLogs(level="ERROR"),
+        ):
+            await app.drain()
+        self.assertFalse([r for r in self.methods() if r.__api_method__ != "sendMessage"])
+        self.assertEqual(app.queue.counts(), {"failed": 1})

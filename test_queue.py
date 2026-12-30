@@ -422,3 +422,97 @@ os._exit(23)
         with patch.object(app, "ADMINS", set()):
             (denied,) = await self.click("export")
             self.assertTrue(denied.show_alert)
+
+    async def test_publish_excludes_gif_documents(self):
+        app.queue.add(2, 2, 1, [("gif_document", "gif")], 1, 0)
+        app.queue.add(2, 2, 2, [("photo", "photo")], 1, 0)
+        await self.publish("1")
+        self.send.reset_mock()
+        with patch.object(Bot, "download", side_effect=AssertionError("GIF must remain queued")):
+            await app.drain()
+        requests = [
+            c.args[1]
+            for c in self.send.await_args_list
+            if c.args[1].__api_method__ != "sendMessage"
+        ]
+        self.assertEqual([r.photo for r in requests], ["photo"])
+        self.assertEqual(app.queue.counts(), {"pending": 1})
+        self.assertTrue(app.queue.paused)
+
+    async def clear_preview(self, uid=2):
+        replies = await self.click("clear", uid=uid)
+        for reply in replies:
+            markup = getattr(reply, "reply_markup", None)
+            if markup:
+                actions = [button.callback_data for row in markup.inline_keyboard for button in row]
+                yes = next((a for a in actions if a and a.startswith("q:clear_yes:")), None)
+                no = next((a for a in actions if a and a.startswith("q:clear_no:")), None)
+                if yes and no:
+                    return yes[2:], no[2:]
+        self.fail("Clear confirmation buttons missing")
+
+    async def test_clear_snapshot_preserves_sent_sending_and_new_items(self):
+        app.save_option("admins", [99])
+        for n in range(1, 7):
+            app.queue.add(2, 2, n, [("photo", f"p{n}")], 1, 0)
+        with app.queue.db:
+            for n, status in (
+                (1, "sent"),
+                (2, "discarded"),
+                (3, "sending"),
+                (4, "failed"),
+                (5, "review"),
+            ):
+                app.queue.db.execute("UPDATE queue SET status=? WHERE message_id=?", (status, n))
+        backup = app.queue.export()
+        app.queue.publish(2, 1)
+        yes, no = await self.clear_preview(uid=99)
+        app.queue.add(2, 2, 7, [("photo", "p7")], 1, 0)
+        await self.click(yes, uid=2)
+        self.assertEqual(app.queue.one("SELECT count(*) FROM queue")[0], 7)
+        await self.click(yes, uid=99)
+        remaining = list(app.queue.db.execute("SELECT message_id,status FROM queue ORDER BY id"))
+        self.assertEqual(
+            [tuple(row) for row in remaining],
+            [(1, "sent"), (2, "discarded"), (3, "sending"), (7, "pending")],
+        )
+        self.assertTrue(app.queue.paused)
+        self.assertIsNone(app.queue.run())
+        await self.click(yes, uid=99)
+        self.assertEqual(app.queue.one("SELECT count(*) FROM queue")[0], 4)
+        self.assertEqual(app.queue.restore(app.queue.parse(backup)), 3)
+
+    async def test_clear_cancel_and_access(self):
+        app.queue.add(2, 2, 1, [("photo", "a")], 1, 0)
+        before = app.queue.export()
+        (denied,) = await self.click("clear", uid=123)
+        self.assertTrue(denied.show_alert)
+        yes, no = await self.clear_preview()
+        await self.click(no)
+        await self.click(yes)
+        self.assertEqual(app.queue.export(), before)
+        self.assertFalse(app.queue.paused)
+
+    async def test_clear_expired_and_revoked(self):
+        app.queue.add(2, 2, 1, [("photo", "a")], 1, 0)
+        app.save_option("admins", [99])
+        yes, _ = await self.clear_preview(uid=99)
+        token, _, candidates = app.clear_previews[99]
+        app.clear_previews[99] = (token, -1, candidates)
+        await self.click(yes, uid=99)
+        self.assertEqual(app.queue.pending_images(), 1)
+        yes, _ = await self.clear_preview(uid=99)
+        app.save_option("admins", [])
+        (denied,) = await self.click(yes, uid=99)
+        self.assertTrue(denied.show_alert)
+        self.assertEqual(app.queue.pending_images(), 1)
+
+    async def test_gif_document_backup_roundtrip(self):
+        app.queue.add(2, 2, 10, [("gif_document", "gif_file_id")], 1, 0)
+        backup = app.queue.export()
+        self.open("fresh.db")
+        self.assertEqual(app.queue.restore(app.queue.parse(backup)), 1)
+        row = app.queue.claim(app.queue.head()[0])[0]
+        self.assertEqual(row["media_type"], "gif_document")
+        self.assertEqual(row["file_id"], "gif_file_id")
+        self.assertEqual(app.queue.pending_images(), 0)
