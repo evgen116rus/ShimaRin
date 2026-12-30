@@ -1,4 +1,5 @@
 import asyncio
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,6 +37,11 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
                 _last_send=0,
             ),
             patch.object(self.bot.session, "make_request", self.send),
+            patch.object(
+                Bot,
+                "download",
+                side_effect=lambda fid, *a, **k: io.BytesIO(("data:" + str(fid)).encode()),
+            ),
         ):
             mock.start()
             self.addCleanup(mock.stop)
@@ -103,7 +109,7 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
     async def test_existing_album(self):
         app.save_settings({"group_size": 3})
         self.m.message_id = 1
-        app.publish_items(self.m, [("photo", str(i)) for i in range(4)])
+        await app.publish_items(self.m, [("photo", str(i)) for i in range(4)])
         await app.drain()
         a, b = self.methods()
         self.assertEqual(len(a.media), 3)
@@ -240,3 +246,37 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
             await app.drain()
         self.assertFalse([r for r in self.methods() if r.__api_method__ != "sendMessage"])
         self.assertEqual(app.queue.counts(), {"failed": 1})
+
+    async def test_exact_duplicates_by_unique_file_id_and_hash(self):
+        import io
+
+        def downloaded(fid, *args, **kwargs):
+            return io.BytesIO({"a": b"first", "b": b"second", "c": b"first"}[fid])
+
+        self.m.message_id = 1
+        with patch.object(Bot, "download", side_effect=downloaded):
+            self.assertEqual(
+                await app.checked_enqueue(self.m, [("photo", "a")], unique_ids=["u1"]), 1
+            )
+            self.m.message_id = 2
+            self.assertEqual(
+                await app.checked_enqueue(self.m, [("photo", "b")], unique_ids=["u1"]), 0
+            )
+            self.m.message_id = 3
+            self.assertEqual(
+                await app.checked_enqueue(self.m, [("photo", "a")], unique_ids=["u2"]), 0
+            )
+            self.m.message_id = 4
+            self.assertEqual(
+                await app.checked_enqueue(self.m, [("photo", "c")], unique_ids=["u3"]), 0
+            )
+        self.assertEqual(app.queue.pending_images(), 1)
+
+    async def test_forwarded_photo_dedup_in_dispatcher(self):
+        import io
+
+        photo = {"file_id": "p1", "file_unique_id": "unique", "width": 10, "height": 10}
+        with patch.object(Bot, "download", side_effect=lambda *a, **k: io.BytesIO(b"same")):
+            await self.feed_media(1, photo=[photo])
+            await self.feed_media(2, photo=[dict(photo, file_id="p2")])
+        self.assertEqual(app.queue.pending_images(), 1)

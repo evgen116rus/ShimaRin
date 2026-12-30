@@ -32,6 +32,11 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
                 SETTINGS_FILE=str(self.path / "settings.json"),
             ),
             patch.object(self.bot.session, "make_request", self.send),
+            patch.object(
+                Bot,
+                "download",
+                side_effect=lambda fid, *a, **k: io.BytesIO(("data:" + str(fid)).encode()),
+            ),
         ):
             mock.start()
             self.addCleanup(mock.stop)
@@ -516,3 +521,292 @@ os._exit(23)
         self.assertEqual(row["media_type"], "gif_document")
         self.assertEqual(row["file_id"], "gif_file_id")
         self.assertEqual(app.queue.pending_images(), 0)
+
+    async def test_select_images_snapshot_and_publish(self):
+        app.queue.pause(True)
+        for n, kind in enumerate(("photo", "video", "document", "photo", "photo"), 1):
+            app.queue.add(2, 2, n, [(kind, f"f{n}")], 1, 0)
+        rows = app.queue.select_images(2, 3)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(
+            [app.queue.one("SELECT file_id FROM queue WHERE id=?", (r[0],))[0] for r in rows],
+            ["f3", "f4"],
+        )
+        self.assertEqual(app.queue.select_images(0, 2), [])
+        self.assertEqual(app.queue.select_images(3, 2), [])
+        self.assertEqual(app.queue.select_images(1, 5), [])
+        before = app.queue.export()
+        self.assertIsNone(app.queue.publish_selection(rows, 2))
+        self.assertFalse(app.queue.paused)
+        self.open()
+        self.assertEqual(app.queue.run()["remaining"], 2)
+        self.assertEqual(app.queue.select_images(2, 3), rows)
+        self.assertIsNotNone(app.queue.publish_selection(rows, 2))
+        app.queue.pause(True)
+        self.assertIsNone(app.queue.run())
+        self.assertEqual(app.queue.export(), before)
+
+    async def test_range_preview_and_publish_buttons(self):
+        app.queue.pause(True)
+        for n in range(1, 6):
+            app.queue.add(2, 2, n, [("photo", f"p{n}")], 1, 0)
+        before = app.queue.export()
+        for command in ("/preview 2-4", "/publish 2-4"):
+            replies = await self.feed(message=dict(self.msg(), text=command))
+            self.assertTrue(replies)
+            buttons = [
+                b.callback_data
+                for r in replies
+                if getattr(r, "reply_markup", None)
+                for row in r.reply_markup.inline_keyboard
+                for b in row
+            ]
+            self.assertTrue(any(b and b.startswith("q:range_yes:") for b in buttons))
+            self.assertTrue(any(b and b.startswith("q:range_no:") for b in buttons))
+            self.assertEqual(app.queue.export(), before)
+            self.assertTrue(app.queue.paused)
+        previews = await self.feed(message=dict(self.msg(), text="/preview 2-4"))
+        photos = [r for r in previews if getattr(r, "__api_method__", "") == "sendMediaGroup"]
+        self.assertEqual(len(photos), 1)
+        self.assertEqual(photos[0].chat_id, 2)
+        self.assertEqual([m.media for m in photos[0].media], ["p2", "p3", "p4"])
+        replies = await self.feed(message=dict(self.msg(), text="/publish 2-4"))
+        buttons = [
+            b.callback_data
+            for r in replies
+            if getattr(r, "reply_markup", None)
+            for row in r.reply_markup.inline_keyboard
+            for b in row
+        ]
+        await self.click(next(b[2:] for b in buttons if b and b.startswith("q:range_yes:")), uid=99)
+        self.assertTrue(app.queue.paused)
+        await self.click(next(b[2:] for b in buttons if b and b.startswith("q:range_yes:")))
+        self.assertFalse(app.queue.paused)
+        self.assertEqual(app.queue.run()["remaining"], 3)
+        self.open()
+        self.assertEqual(app.queue.run()["remaining"], 3)
+        self.assertIsNotNone(app.queue.publish_selection(app.queue.select_images(1, 1), 1))
+
+    async def test_range_expiry_and_changed_selection(self):
+        app.queue.pause(True)
+        for n in range(1, 4):
+            app.queue.add(2, 2, n, [("photo", f"p{n}")], 1, 0)
+        replies = await self.feed(message=dict(self.msg(), text="/publish 2-3"))
+        button = next(
+            b.callback_data
+            for r in replies
+            if getattr(r, "reply_markup", None)
+            for row in r.reply_markup.inline_keyboard
+            for b in row
+            if b.callback_data and b.callback_data.startswith("q:range_yes:")
+        )
+        token, _, selection = app.range_previews[2]
+        app.range_previews[2] = token, -1, selection
+        await self.click(button[2:])
+        self.assertTrue(app.queue.paused)
+        self.assertIsNone(app.queue.run())
+        replies = await self.feed(message=dict(self.msg(), text="/publish 2-3"))
+        button = next(
+            b.callback_data
+            for r in replies
+            if getattr(r, "reply_markup", None)
+            for row in r.reply_markup.inline_keyboard
+            for b in row
+            if b.callback_data and b.callback_data.startswith("q:range_yes:")
+        )
+        selection = app.range_previews[2][2]
+        with app.queue.db:
+            app.queue.db.execute("UPDATE queue SET status='sent' WHERE id=?", (selection[0][0],))
+        await self.click(button[2:])
+        self.assertTrue(app.queue.paused)
+        self.assertIsNone(app.queue.run())
+
+    async def test_visual_similar_keep_skip_and_restart(self):
+        from PIL import Image
+
+        def encoded(fmt, quality=90):
+            image = Image.new("RGB", (128, 128))
+            image.putdata([(x * 2, y * 2, (x + y) % 256) for y in range(128) for x in range(128)])
+            stream = io.BytesIO()
+            image.save(stream, format=fmt, **({"quality": quality} if fmt == "JPEG" else {}))
+            return stream.getvalue()
+
+        content = {
+            "original": encoded("PNG"),
+            "similar": encoded("JPEG", 90),
+            "similar2": encoded("JPEG", 80),
+        }
+
+        def downloaded(fid, *args, **kwargs):
+            return io.BytesIO(content[fid])
+
+        def message(n):
+            from aiogram.types import Message
+
+            return Message.model_validate(dict(self.msg(n)), context={"bot": self.bot})
+
+        app.queue.pause(True)
+        with patch.object(Bot, "download", side_effect=downloaded):
+            await app.checked_enqueue(message(1), [("photo", "original")], unique_ids=["u1"])
+            await app.checked_enqueue(message(2), [("photo", "similar")], unique_ids=["u2"])
+            row = app.queue.one("SELECT group_id FROM queue WHERE status='similar'")
+            self.assertIsNotNone(row)
+            gid = row[0]
+            self.open()
+            replies = await self.click("compare:" + gid, uid=99)
+            self.assertFalse(any(getattr(r, "__api_method__", "") == "sendPhoto" for r in replies))
+            replies = await self.click("compare:" + gid)
+            photos = [r for r in replies if getattr(r, "__api_method__", "") == "sendPhoto"]
+            self.assertEqual([r.chat_id for r in photos], [2, 2])
+            self.assertEqual([r.photo for r in photos], ["original", "similar"])
+            await self.click("keep:" + gid, uid=99)
+            self.assertEqual(
+                app.queue.one("SELECT status FROM queue WHERE group_id=?", (gid,))[0], "similar"
+            )
+            await self.click("keep:" + gid)
+            self.assertEqual(
+                app.queue.one("SELECT status FROM queue WHERE group_id=?", (gid,))[0], "pending"
+            )
+            await self.click("skip:" + gid)
+            self.assertEqual(
+                app.queue.one("SELECT status FROM queue WHERE group_id=?", (gid,))[0], "pending"
+            )
+            await app.checked_enqueue(message(3), [("photo", "similar2")], unique_ids=["u3"])
+            row = app.queue.one("SELECT group_id FROM queue WHERE status='similar'")
+            self.assertIsNotNone(row)
+            await self.click("skip:" + row[0])
+            self.assertNotEqual(
+                app.queue.one("SELECT status FROM queue WHERE group_id=?", (row[0],))[0], "pending"
+            )
+
+    async def test_range_drain_after_restart_preserves_other_items(self):
+        app.queue.pause(True)
+        for n in range(1, 7):
+            app.queue.add(2, 2, n, [("photo", f"p{n}")], 1, 0)
+        selection = app.queue.select_images(2, 4)
+        self.assertIsNone(app.queue.publish_selection(selection, 2))
+        self.open()
+        self.send.reset_mock()
+        await app.drain()
+        channel = [
+            call.args[1]
+            for call in self.send.await_args_list
+            if getattr(call.args[1], "chat_id", None) == app.CHANNEL_ID
+        ]
+        sent = []
+        for request in channel:
+            if request.__api_method__ == "sendMediaGroup":
+                sent.extend(item.media for item in request.media)
+            else:
+                sent.append(request.photo)
+        self.assertEqual(sent, ["p2", "p3", "p4"])
+        self.assertTrue(app.queue.paused)
+        self.assertIsNone(app.queue.run())
+        self.open()
+        self.assertTrue(app.queue.paused)
+        remaining = [
+            row[0]
+            for row in app.queue.db.execute(
+                "SELECT file_id FROM queue WHERE status='pending' ORDER BY id"
+            )
+        ]
+        self.assertEqual(remaining, ["p1", "p5", "p6"])
+
+    async def test_index_legacy_photo_and_similar_backup(self):
+        import hashlib
+
+        from aiogram.types import Message
+        from PIL import Image
+
+        image = Image.new("RGB", (96, 96))
+        image.putdata([(x * 2, y * 2, (x + y) % 256) for y in range(96) for x in range(96)])
+        png = io.BytesIO()
+        jpg = io.BytesIO()
+        image.save(png, format="PNG")
+        image.save(jpg, format="JPEG", quality=90)
+        original, encoded = png.getvalue(), jpg.getvalue()
+        app.queue.pause(True)
+        app.queue.add(2, 2, 1, [("photo", "old")], 1, 0)
+        before = tuple(app.queue.one("SELECT id,group_id,status FROM queue"))
+        with patch.object(
+            Bot,
+            "download",
+            side_effect=lambda fid, *a, **k: io.BytesIO(
+                {"old": original, "new": encoded, "duplicate": original}[fid]
+            ),
+        ):
+            await self.click("index", uid=99)
+            self.assertIsNone(app.queue.one("SELECT visual FROM queue")[0])
+            replies = await self.click("index")
+            self.assertTrue(
+                any("1 \u0438\u0437 1" in (getattr(r, "text", "") or "") for r in replies)
+            )
+            row = app.queue.one("SELECT id,group_id,status,digest,visual FROM queue")
+            self.assertEqual(tuple(row)[:3], before)
+            self.assertEqual(row["digest"], hashlib.sha256(original).hexdigest())
+            self.assertEqual(len(row["visual"]), 112)
+
+            def message(n):
+                return Message.model_validate(self.msg(n), context={"bot": self.bot})
+
+            self.assertEqual(await app.checked_enqueue(message(2), [("photo", "duplicate")]), 0)
+            await app.checked_enqueue(message(3), [("photo", "new")], unique_ids=["new_unique"])
+        held = app.queue.one("SELECT * FROM queue WHERE status='similar'")
+        self.assertIsNotNone(held)
+        self.assertEqual(held["similar_to"], row["visual"])
+        backup = app.queue.export()
+        self.open("restored.db")
+        self.assertEqual(app.queue.restore(app.queue.parse(backup)), 2)
+        restored = app.queue.one("SELECT * FROM queue WHERE status='similar'")
+        for key in ("file_id", "unique_id", "digest", "visual", "similar_to", "status"):
+            self.assertEqual(restored[key], held[key])
+        self.assertEqual(app.queue.restore(app.queue.parse(backup)), 0)
+
+    async def test_migrate_v112_schema_preserves_queue(self):
+        import sqlite3
+
+        path = self.path / "legacy.db"
+        db = sqlite3.connect(path)
+        db.executescript("""
+            CREATE TABLE config(owner TEXT PRIMARY KEY, paused INTEGER DEFAULT 0);
+            CREATE TABLE publication_run(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                remaining INTEGER NOT NULL, cutoff INTEGER NOT NULL, size INTEGER NOT NULL
+            );
+            CREATE TABLE queue(
+                id INTEGER PRIMARY KEY, group_id TEXT NOT NULL,
+                chat_id INTEGER, user_id INTEGER, message_id INTEGER, part TEXT,
+                media_type TEXT, file_id TEXT, content BLOB, created_at INTEGER,
+                status TEXT DEFAULT 'pending', batch TEXT, capacity INTEGER,
+                ready REAL DEFAULT 0, error TEXT, UNIQUE(chat_id,message_id,part)
+            );
+        """)
+        db.execute(
+            "INSERT INTO config VALUES(?,1)", (json.dumps([self.bot.id, str(app.CHANNEL_ID)]),)
+        )
+        db.executemany(
+            "INSERT INTO queue VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (11, "g1", 2, 2, 1, "0", "photo", "p1", None, 1, "pending", None, 2, 0, None),
+                (12, "g1", 2, 2, 2, "0", "photo", "p2", None, 2, "pending", None, 2, 0, None),
+                (13, "g2", 2, 2, 3, "0", "document", "doc", None, 3, "failed", None, 1, 0, "error"),
+                (14, "g3", 2, 2, 4, "0", "photo", "sent", None, 4, "sent", None, 1, 0, None),
+            ],
+        )
+        db.commit()
+        original = db.execute("SELECT * FROM queue ORDER BY id").fetchall()
+        db.close()
+        self.open("legacy.db")
+        self.assertTrue(app.queue.paused)
+        rows = app.queue.db.execute("SELECT * FROM queue ORDER BY id").fetchall()
+        self.assertEqual([tuple(r)[:15] for r in rows], original)
+        for row in rows:
+            for key in ("unique_id", "digest", "visual", "similar_to"):
+                self.assertIsNone(row[key])
+        self.assertEqual(app.queue.one("PRAGMA integrity_check")[0], "ok")
+        self.open("legacy.db")
+        self.assertTrue(app.queue.paused)
+        self.assertEqual(
+            [tuple(r)[:15] for r in app.queue.db.execute("SELECT * FROM queue ORDER BY id")],
+            original,
+        )

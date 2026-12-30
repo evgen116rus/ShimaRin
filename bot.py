@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import html
+import io
 import json
 import logging
 import os
@@ -47,6 +49,11 @@ from aiogram.types import (
 from queue_store import MAX_BACKUP, Queue
 
 logging.basicConfig(level=logging.INFO)
+try:
+    from PIL import Image, ImageOps
+except ImportError:
+    Image = None
+
 logger = logging.getLogger(__name__)
 
 # ============================================================
@@ -106,8 +113,8 @@ def close_batch():
         changed.set()
 
 
-def enqueue(m, items, *, limit=1, album=None, prefix="", auto=False):
-    queue.add(
+def enqueue(m, items, *, limit=1, album=None, prefix="", auto=False, fingerprints=None):
+    result = queue.add(
         m.chat.id,
         m.from_user.id if m.from_user else 0,
         m.message_id,
@@ -117,15 +124,160 @@ def enqueue(m, items, *, limit=1, album=None, prefix="", auto=False):
         album,
         prefix,
         auto,
+        fingerprints,
     )
     changed.set()
+    return result
+
+
+def fingerprint(data, image):
+    digest = hashlib.sha256(data).hexdigest()
+    if image and Image is not None:
+        try:
+            with Image.open(
+                io.BytesIO(data), formats=("JPEG", "PNG", "WEBP", "BMP", "TIFF")
+            ) as source:
+                if source.width * source.height > 25_000_000:
+                    return digest, None
+                source.thumbnail((256, 256))
+                small = ImageOps.exif_transpose(source).convert("RGB")
+                gray = small.convert("L").resize((9, 8)).tobytes()
+                bits = 0
+                for y in range(8):
+                    for x in range(8):
+                        i = 9 * y + x
+                        bits = (bits << 1) | (gray[i] > gray[i + 1])
+                return digest, f"{bits:016x}" + small.resize((4, 4)).tobytes().hex()
+        except Exception:
+            logger.debug("Image comparison unavailable", exc_info=True)
+    return digest, None
+
+
+# Serialize intake so Telegram download speed cannot reorder a burst of photos.
+intake = asyncio.Lock()
+
+
+async def media_fingerprint(value, image):
+    if isinstance(value, bytes):
+        data = value
+    elif image:
+        try:
+            with await bot.download(value, timeout=15) as stream:
+                data = stream.read()
+        except Exception:
+            logger.warning("Image download unavailable, checking Telegram IDs only")
+            return None, None
+    else:
+        return None, None
+    return await asyncio.to_thread(fingerprint, data, image) if data else (None, None)
+
+
+indexing = asyncio.Lock()
+
+
+async def index_queue(m, uid):
+    if Image is None:
+        await m.answer("Для визуального сравнения установи Pillow на хостинге.")
+        return
+    if indexing.locked():
+        await m.answer("Подготовка уже идёт.")
+        return
+    async with indexing:
+        keys = list(queue.unindexed())
+        await m.answer(
+            f"Готовлю картинки для сравнения с новыми. Всего: {len(keys)}. Публикации идут в прежнем режиме."
+        )
+        indexed = 0
+        for key in keys:
+            if uid not in admin_ids():
+                return
+            row = queue.selection_row(key)
+            if row:
+                digest, visual = await media_fingerprint(row["content"] or row["file_id"], True)
+                if digest:
+                    saved = queue.save_fingerprint(key, digest, visual)
+                    if visual:
+                        indexed += saved
+                if not row["content"] and key != keys[-1]:
+                    await asyncio.sleep(0.5)
+        await m.answer(
+            f"Готово для визуального сравнения: {indexed} из {len(keys)}. Остальные недоступны, уже отправлены или формат не поддерживается."
+        )
+
+
+async def checked_enqueue(m, items, unique_ids=None, **kwargs):
+    fingerprints = []
+    async with intake:
+        for index, (kind, value) in enumerate(items):
+            unique = unique_ids[index] if unique_ids else None
+            image = kind in ("photo", "document")
+            if isinstance(value, str) and queue.exact(value, unique, None):
+                digest, visual = None, None
+            else:
+                digest, visual = await media_fingerprint(value, image)
+            fingerprints.append((unique, digest, visual))
+        if not is_admin(m):
+            return 0
+        added, duplicates, held = enqueue(m, items, fingerprints=fingerprints, **kwargs)
+    if duplicates:
+        await m.answer(f"Пропущено точных повторов: {duplicates}.")
+    for gid in held:
+        if private_admin(m.from_user, m.chat):
+            await m.answer(
+                "Похоже на другую картинку. До решения отправки не будет.",
+                reply_markup=keyboard(*similar_buttons(gid)),
+            )
+        else:
+            await m.answer("Есть похожая картинка. Открой /queue в личке с ботом.")
+    return added
+
+
+def similar_buttons(gid):
+    return [
+        [queue_button("👁 Сравнить", "compare:" + gid)],
+        [
+            queue_button("Добавить в конец", "keep:" + gid),
+            queue_button("Пропустить", "skip:" + gid),
+        ],
+    ]
+
+
+async def similar_click(m, uid, action, gid):
+    row = queue.similar(gid)
+    if not row:
+        await m.answer("Картинка уже обработана или удалена.")
+        return
+    if action == "compare":
+        other = queue.one(
+            "SELECT * FROM queue WHERE visual=? AND group_id!=? AND status!='discarded' AND (file_id IS NOT NULL OR content IS NOT NULL) ORDER BY id LIMIT 1",
+            (row["similar_to"], gid),
+        )
+        if other:
+            try:
+                await bot(build_request([other], "Ранее полученная картинка", target=uid))
+            except Exception:
+                other = None
+        if not other:
+            await m.answer("Предыдущая картинка недоступна.")
+        if uid in admin_ids() and queue.similar(gid):
+            try:
+                await bot(build_request([row], "Новая картинка", target=uid))
+            except Exception:
+                await m.answer("Не удалось показать новую картинку. Попробуй позже через /queue.")
+                return
+            await m.answer("Добавить новую картинку?", reply_markup=keyboard(*similar_buttons(gid)))
+        return
+    keep = action == "keep"
+    queue.decide(gid, keep)
+    changed.set()
+    await m.answer("Добавлено в конец очереди." if keep else "Картинка пропущена.")
 
 
 def gif_bytes(data):
     return data.startswith((b"GIF87a", b"GIF89a"))
 
 
-def build_request(rows, caption):
+def build_request(rows, caption, target=CHANNEL_ID):
     media = []
     for i, row in enumerate(rows):
         kind = "document" if row["media_type"] == "video_document" else row["media_type"]
@@ -133,7 +285,7 @@ def build_request(rows, caption):
         if kind == "copy":
             chat, message = fid.split(":")
             return CopyMessage(
-                chat_id=CHANNEL_ID,
+                chat_id=target,
                 from_chat_id=chat if chat.startswith("@") else int(chat),
                 message_id=int(message),
                 caption=caption or "",
@@ -148,12 +300,12 @@ def build_request(rows, caption):
                 "animation": SendAnimation,
                 "document": SendDocument,
             }[kind]
-            return cls(chat_id=CHANNEL_ID, caption=caption, **{kind: fid})
+            return cls(chat_id=target, caption=caption, **{kind: fid})
         cls = {"photo": InputMediaPhoto, "video": InputMediaVideo, "document": InputMediaDocument}[
             kind
         ]
         media.append(cls(media=fid, caption=caption if i == 0 else None))
-    return SendMediaGroup(chat_id=CHANNEL_ID, media=media)
+    return SendMediaGroup(chat_id=target, media=media)
 
 
 async def deliver(rows):
@@ -178,7 +330,7 @@ async def deliver(rows):
         request = build_request(rows, next_caption())
         for attempt in range(6):
             try:
-                await bot(request)
+                response = await bot(request)
                 break
             except TelegramRetryAfter as exc:
                 if attempt == 5:
@@ -200,7 +352,13 @@ async def deliver(rows):
         else:
             note = f"⚠️ Отправка №{rows[0]['id']} требует проверки. Открой /queue."
     else:
-        queue.finish(gid, "sent")
+        sent_files = []
+        for row, post in zip(rows, response if isinstance(response, list) else [response]):
+            if row["media_type"] == "photo" and isinstance(post, Message) and post.photo:
+                sent_files.append(
+                    (post.photo[-1].file_id, post.photo[-1].file_unique_id, row["id"])
+                )
+        queue.finish(gid, "sent", sent_files=sent_files)
         note = f"✅ Опубликовано файлов: {len(rows)}"
     if limited and queue.paused:
         note += f"\n⏸ Очередь на паузе. Осталось картинок: {queue.pending_images()}."
@@ -627,6 +785,7 @@ async def manage_admins(q: CallbackQuery, arg: str):
             if action == "revoke":
                 previews.pop(uid, None)
                 clear_previews.pop(uid, None)
+                range_previews.pop(uid, None)
     except (OSError, ValueError):
         await q.answer("Проверь содержимое и права доступа к settings.json.", show_alert=True)
         return
@@ -762,8 +921,11 @@ async def help_command(m: Message):
         "файлы всех администраторов после подтверждения. "
         "Для переноса поставь очередь на паузу и дождись завершения отправки. "
         "Импорт добавляет новые записи после подтверждения.\n"
+        "Точные повторы пропускаются. Похожие картинки можно сравнить, добавить или пропустить через /queue. Там же можно подготовить старые фото для сравнения с новыми.\n"
         "/group 10 — от 1 до 10 картинок в группе. 1 отключает объединение.\n"
         "/delay 30 — доп. задержка в секундах от 0 до 86400.\n"
+        "/preview 11-43 — показать в личке картинки с 11-й по 43-ю включительно. Нумерация с 1 по общей очереди ожидания. Для стабильного просмотра включи паузу.\n"
+        "/publish 11-43 — выбрать отрезок для публикации с подтверждением.\n"
         "/publish 33 — отправить до 33 картинок без доп. задержки и остановиться. "
         "При группе 10 получится 10 + 10 + 10 + 3. Видео остаются в очереди.\n"
         "Если результат неизвестен, по умолчанию пост вернётся в конец очереди. "
@@ -797,6 +959,7 @@ async def start(m: Message):
         "/delay N — задержка перед отправкой в секундах\n"
         "/nocaption — отключить подпись\n"
         "/status — текущие настройки\n"
+        "/preview 2-5 — посмотреть отрезок очереди в личке\n"
         "/publish N — опубликовать до N картинок и поставить на паузу\n"
         "/queue — состояние очереди отправки\n"
         "/test — проверка доступа к каналу",
@@ -1074,7 +1237,14 @@ def queue_view():
         text += f"\nОсталось выгрузить до {run['remaining']} картинок. Пауза отменит выгрузку."
     else:
         rows.insert(0, [queue_button("🖼 Выгрузить картинки", "publish")])
-        text += "\n/publish N — выгрузить до N картинок и остановиться."
+        text += "\n/publish N — выгрузить до N картинок и остановиться.\n/preview 2-5 — посмотреть отрезок в личке."
+    if counts.get("similar"):
+        text += f"\nПохожих картинок на проверке: {counts['similar']}. Кнопки относятся к первой."
+        rows.extend(similar_buttons(queue.similar()["group_id"]))
+    if Image is not None and queue.unindexed().fetchone():
+        rows.append([queue_button("🔍 Скачать старые фото для сравнения", "index")])
+    if Image is None:
+        text += "\nБез Pillow доступны только точные совпадения."
     issue = queue.issue()
     if issue:
         gid = issue["group_id"]
@@ -1104,9 +1274,114 @@ async def cmd_publish(m: Message, command: CommandObject):
     await start_publication(m, command.args or "")
 
 
-PUBLISH_HINT = (
-    "Сколько картинок отправить в канал? Ответь числом. После выгрузки очередь встанет на паузу."
-)
+range_previews = {}
+
+
+def parse_range(raw):
+    match = re.fullmatch(r"([0-9]{1,18})\s*[-–—]\s*([0-9]{1,18})", raw.strip())
+    return tuple(map(int, match.groups())) if match else None
+
+
+def expire_range(uid, token):
+    if range_previews.get(uid, (None,))[0] == token:
+        range_previews.pop(uid)
+
+
+async def range_prompt(m, uid, selection, preview, label=""):
+    token = uuid4().hex
+    range_previews[uid] = token, time.monotonic() + 300, selection
+    asyncio.get_running_loop().call_later(300, expire_range, uid, token)
+    buttons = [] if preview else [[queue_button("👁 Посмотреть в личке", "range_view:" + token)]]
+    buttons.append(
+        [
+            queue_button("📣 В канал", "range_yes:" + token),
+            queue_button("Отмена", "range_no:" + token),
+        ]
+    )
+    await m.answer(
+        f"{label}Выбрано картинок: {len(selection)}. Опубликовать в канале и поставить очередь на паузу? Выбор действует 5 минут.",
+        reply_markup=keyboard(*buttons),
+    )
+
+
+async def preview_selection(m, uid, selection):
+    size = get_group_size()
+    pos = 0
+    while pos < len(selection):
+        if uid not in admin_ids():
+            return
+        rows = []
+        for key in selection[pos : pos + size]:
+            row = queue.selection_row(key)
+            if not row:
+                await m.answer("Выбор устарел. Поставь очередь на паузу и повтори запрос.")
+                return
+            if rows and any(row[k] != rows[0][k] for k in ("chat_id", "user_id", "media_type")):
+                break
+            rows.append(row)
+        try:
+            request = build_request(rows, None, target=uid)
+            try:
+                await bot(request)
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after + 1)
+                if uid not in admin_ids():
+                    return
+                await bot(request)
+        except Exception:
+            logger.exception("Private preview failed")
+            await m.answer(
+                "Не удалось показать весь отрезок. Попробуй ещё раз или выбери меньше картинок."
+            )
+            return
+        pos += len(rows)
+        if pos < len(selection):
+            await asyncio.sleep(1)
+    if uid in admin_ids():
+        await range_prompt(m, uid, selection, True)
+
+
+async def request_range(m, bounds, preview):
+    selection = queue.select_images(*bounds) if bounds else []
+    if not selection:
+        await m.answer(
+            f"Укажи отрезок, например /preview 2-5. Сейчас в ожидании картинок: {queue.pending_images()}. Нумерация с 1."
+        )
+        return
+    uid = m.from_user.id
+    if preview:
+        await preview_selection(m, uid, selection)
+    else:
+        await range_prompt(m, uid, selection, False, f"Позиции {bounds[0]}–{bounds[1]}. ")
+
+
+async def range_click(m, uid, action, token):
+    saved = range_previews.get(uid)
+    if not saved or saved[0] != token or time.monotonic() >= saved[1]:
+        await m.answer("Выбор устарел. Запроси отрезок заново.")
+        return
+    del range_previews[uid]
+    if action == "range_view":
+        await preview_selection(m, uid, saved[2])
+    elif action == "range_yes":
+        error = queue.publish_selection(saved[2], get_group_size())
+        if not error:
+            changed.set()
+        await m.answer(
+            error
+            or f"Отправляю выбранные картинки в канал ({len(saved[2])}). Затем очередь встанет на паузу."
+        )
+    else:
+        await m.answer("Выбор отменён.")
+
+
+@dp.message(Command("preview"))
+async def cmd_preview(m: Message, command: CommandObject):
+    if private_admin(m.from_user, m.chat):
+        await request_range(m, parse_range(command.args or ""), True)
+
+
+PUBLISH_HINT = "Ответь числом для отправки первых картинок или отрезком 11-43 для выбора и просмотра. После выгрузки очередь встанет на паузу."
 
 
 @dp.message(F.reply_to_message.text == PUBLISH_HINT, F.text)
@@ -1118,6 +1393,9 @@ async def publish_reply(m: Message):
 
 async def start_publication(m: Message, raw: str):
     raw = raw.strip()
+    if bounds := parse_range(raw):
+        await request_range(m, bounds, False)
+        return
     if not re.fullmatch(r"[0-9]{1,18}", raw) or int(raw) < 1:
         await m.answer(
             "Укажи число картинок. Например, /publish 33 при /group 10 даст 10 + 10 + 10 + 3."
@@ -1206,6 +1484,18 @@ async def queue_click(q: CallbackQuery):
         return
     action, _, arg = q.data[2:].partition(":")
     await q.answer()
+    if action == "index":
+        if private_admin(q.from_user, m.chat):
+            await index_queue(m, q.from_user.id)
+        return
+    if action in ("compare", "keep", "skip"):
+        if private_admin(q.from_user, m.chat):
+            await similar_click(m, q.from_user.id, action, arg)
+        return
+    if action in ("range_view", "range_yes", "range_no"):
+        if private_admin(q.from_user, m.chat):
+            await range_click(m, q.from_user.id, action, arg)
+        return
     if action in ("clear", "clear_yes", "clear_no"):
         if private_admin(q.from_user, m.chat):
             await clear_queue_prompt(m, q.from_user.id, action, arg)
@@ -1355,9 +1645,10 @@ async def on_media(m: Message):
     auto = kind in ("photo", "document")
     album = m.media_group_id if kind in ("photo", "video") else None
     try:
-        enqueue(
+        await checked_enqueue(
             m,
             [(kind, file.file_id)],
+            unique_ids=[file.file_unique_id],
             limit=get_group_size() if auto or album else 1,
             album=album,
             auto=auto,
@@ -1388,6 +1679,7 @@ def get_rich(m: Message):
 def collect_media(
     node,
     out: list,
+    unique_ids=None,
 ):
 
     if isinstance(node, dict):
@@ -1398,6 +1690,8 @@ def collect_media(
 
             if isinstance(photo, dict) and photo.get("file_id"):
                 out.append(("photo", photo["file_id"]))
+                if unique_ids is not None:
+                    unique_ids.append(photo.get("file_unique_id"))
 
             return
 
@@ -1406,6 +1700,8 @@ def collect_media(
 
             if isinstance(obj, dict) and obj.get("file_id"):
                 out.append((t, obj["file_id"]))
+                if unique_ids is not None:
+                    unique_ids.append(obj.get("file_unique_id"))
 
                 return
 
@@ -1413,6 +1709,7 @@ def collect_media(
             collect_media(
                 value,
                 out,
+                unique_ids,
             )
 
     elif isinstance(node, list):
@@ -1420,6 +1717,7 @@ def collect_media(
             collect_media(
                 value,
                 out,
+                unique_ids,
             )
 
 
@@ -1446,11 +1744,11 @@ def collect_types(
             )
 
 
-def publish_items(m, items, prefix=""):
+async def publish_items(m, items, prefix="", unique_ids=None):
     limit = get_group_size() if all(k == "photo" for k, _ in items) else 10
     if any(k == "animation" for k, _ in items):
         limit = 1
-    enqueue(m, items, limit=limit, prefix=prefix)
+    return await checked_enqueue(m, items, unique_ids, limit=limit, prefix=prefix)
 
 
 @dp.message(lambda m: get_rich(m) is not None)
@@ -1463,9 +1761,11 @@ async def on_rich(m: Message):
 
     items = []
 
+    unique_ids = []
     collect_media(
         rich,
         items,
+        unique_ids,
     )
 
     if not items:
@@ -1488,9 +1788,9 @@ async def on_rich(m: Message):
         return
 
     try:
-        publish_items(m, items)
-
-        await m.answer(f"В очереди файлов: {len(items)}")
+        added = await publish_items(m, items, unique_ids=unique_ids)
+        if added:
+            await m.answer(f"В очереди файлов: {added}")
 
     except Exception as e:
         logger.exception("rich repost failed")
@@ -1603,13 +1903,12 @@ async def repost_link(
             items = []
 
         if items:
-            publish_items(m, items, prefix)
-            return
+            return await publish_items(m, items, prefix)
 
     # Запасной вариант: copy_message.
     from_chat = f"@{username}" if username else int(f"-100{priv_id}")
 
-    enqueue(m, [("copy", f"{from_chat}:{msg_id}")], prefix=prefix)
+    return await checked_enqueue(m, [("copy", f"{from_chat}:{msg_id}")], prefix=prefix)
 
 
 @dp.message(F.text.func(lambda t: bool(LINK_RE.search(t))))
@@ -1622,7 +1921,7 @@ async def on_link(m: Message):
 
     for index, (priv_id, username, msg_id) in enumerate(LINK_RE.findall(m.text)):
         try:
-            await repost_link(
+            added = await repost_link(
                 m,
                 f"{index}:",
                 priv_id,
@@ -1630,7 +1929,7 @@ async def on_link(m: Message):
                 msg_id,
             )
 
-            done += 1
+            done += bool(added)
 
         except Exception as e:
             logger.exception("link repost failed")
@@ -1791,8 +2090,8 @@ async def on_text_with_preview(m: Message):
 
             return
 
-        enqueue(m, [(kind, data)])
-        await m.answer("Добавлено в очередь")
+        if await checked_enqueue(m, [(kind, data)]):
+            await m.answer("Добавлено в очередь")
 
     except Exception as e:
         logger.exception("preview repost failed")
@@ -1884,6 +2183,7 @@ async def main():
                 command="status",
                 description="Текущие настройки",
             ),
+            BotCommand(command="preview", description="Показать отрезок очереди в личке"),
             BotCommand(
                 command="publish",
                 description="Опубликовать N картинок и остановиться",
